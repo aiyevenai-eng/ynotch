@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import AVKit
+import Darwin
 import QuickLookUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -15,6 +16,30 @@ extension Color {
             green: Double((rgb >>  8) & 0xFF) / 255,
             blue:  Double( rgb        & 0xFF) / 255
         )
+    }
+}
+
+private enum SingleInstanceLock {
+    private static let lockPath = "/tmp/com.ynotch.app.lock"
+    private static var lockFD: Int32 = -1
+    static let revealNotification = Notification.Name("com.ynotch.app.reveal")
+
+    static func acquire() -> Bool {
+        guard lockFD == -1 else { return true }
+        let fd = Darwin.open(lockPath, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return true }
+
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            Darwin.close(fd)
+            DistributedNotificationCenter.default().post(name: revealNotification, object: nil)
+            return false
+        }
+
+        lockFD = fd
+        ftruncate(fd, 0)
+        let pid = "\(ProcessInfo.processInfo.processIdentifier)\n"
+        _ = pid.withCString { Darwin.write(fd, $0, strlen($0)) }
+        return true
     }
 }
 
@@ -75,6 +100,8 @@ group.enter(); getClientsFn(.global()) { cs in
         guard let bid = c.perform(NSSelectorFromString("bundleIdentifier"))?.takeUnretainedValue() as? String,
               let name = c.perform(NSSelectorFromString("displayName"))?.takeUnretainedValue() as? String
         else { return nil }
+        let lowerBid = bid.lowercased()
+        if lowerBid.contains("quicklook") || lowerBid == "com.apple.finder" { return nil }
         return ["bundleID": bid, "name": name]
     }
     group.leave()
@@ -89,7 +116,35 @@ let pipe2 = Pipe(); p.standardOutput = pipe2
 try? p.run(); p.waitUntilExit()
 let appPath = String(data: pipe2.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 let lower = appPath.lowercased()
-if lower.contains("neteasemusic") { activeBundleID = "com.netease.163music" }
+
+// Resolve the real owning app's bundle identifier directly from its .app path (the PID
+// MediaRemote hands back is often a helper/renderer process buried inside the app bundle,
+// e.g. ".../Microsoft Edge Helper (Renderer).app/..."). This works for ANY app — any
+// browser, any player — without needing a hardcoded name list, which previously caused
+// unlisted browsers (Edge, Brave, Opera, etc.) to silently fall back to whatever client
+// happened to be first in the list (often wrongly showing/controlling Apple Music instead
+// of the browser that's actually playing).
+var resolvedBundleID: String? = nil
+if let appRange = appPath.range(of: ".app/") {
+    let bundlePath = String(appPath[..<appRange.upperBound].dropLast())
+    resolvedBundleID = Bundle(path: bundlePath)?.bundleIdentifier
+}
+
+// QuickLook's video preview (Finder space bar preview) and Finder itself register a
+// MediaRemote "now playing" session that macOS often fails to tear down once the
+// preview window is closed. Treat these as "nothing playing" instead of letting the
+// stale title/artwork fight with the real player for the active slot.
+let isStaleQuickLookSource = resolvedBundleID?.lowercased().contains("quicklook") ?? false
+    || resolvedBundleID == "com.apple.finder"
+    || lower.contains("quicklookd")
+    || lower.contains("quicklookuiservice")
+    || lower.contains("/finder.app")
+if isStaleQuickLookSource {
+    info = [:]
+    isPlaying = false
+} else if let rb = resolvedBundleID, !rb.isEmpty {
+    activeBundleID = rb
+} else if lower.contains("neteasemusic") { activeBundleID = "com.netease.163music" }
 else if lower.contains("spotify") && !lower.contains("helper") { activeBundleID = "com.spotify.client" }
 else if lower.contains("/music.app") || lower.hasSuffix("/music") { activeBundleID = "com.apple.Music" }
 else {
@@ -182,6 +237,31 @@ if let j = try? JSONSerialization.data(withJSONObject: out), let s = String(data
     static let cmdLike: UInt32 = 32
 }
 
+// Coalesces rapid-fire calls (e.g. every tick of a slider drag) down to roughly one per
+// `interval`, while still guaranteeing a trailing call fires with whatever was last requested —
+// otherwise the last few pixels of a drag would never actually get applied.
+final class Throttler {
+    private var lastFireAt: Date = .distantPast
+    private var pending: DispatchWorkItem?
+
+    func run(interval: TimeInterval = 0.08, action: @escaping () -> Void) {
+        pending?.cancel()
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastFireAt)
+        if elapsed >= interval {
+            lastFireAt = now
+            action()
+        } else {
+            let work = DispatchWorkItem(block: action)
+            pending = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + (interval - elapsed)) { [weak self] in
+                self?.lastFireAt = Date()
+                work.perform()
+            }
+        }
+    }
+}
+
 // MARK: - MusicPlayerModel
 
 final class MusicPlayerModel: ObservableObject {
@@ -193,6 +273,7 @@ final class MusicPlayerModel: ObservableObject {
         let position: Double
         let duration: Double
         let volume: Double
+        let appVolume: Double  // Music.app's own "sound volume" — independent of system output volume
     }
 
     private static let preferredSourceIDs = ["com.apple.Music", "com.netease.163music"]
@@ -210,7 +291,8 @@ final class MusicPlayerModel: ObservableObject {
     @Published var repeatMode: Int = 0  // 0=off, 1=one, 2=all
     @Published var playbackPosition: Double = 0   // seconds
     @Published var trackDuration: Double = 0      // seconds
-    @Published var volume: Double = 0.5           // 0.0–1.0
+    @Published var volume: Double = 0.5           // 0.0–1.0 (system output volume)
+    @Published var appleMusicVolume: Double = 1.0 // 0.0–1.0 (Music.app's own "sound volume")
     @Published var sources: [AudioSource] = []
     @Published var activeBundleID: String = ""
     @Published var selectedBundleID: String = ""  // user's chosen source
@@ -220,16 +302,29 @@ final class MusicPlayerModel: ObservableObject {
 
     private var timer: Timer?
     private var isSwitching = false  // prevents refresh during source switch
+    private var lastRefreshAt: Date = .distantPast
+    private var pendingPlayState: Bool?
+    private var pendingPlayStateUntil: Date = .distantPast
+    private var pendingTrackChangeUntil: Date = .distantPast
+    private var suppressedTrackKey: String = ""
+    private var primaryHoldBundleID: String = ""
+    private var primaryHoldUntil: Date = .distantPast
+    private var lastShuffleRepeatRefreshAt: Date = .distantPast
+
+    // Set by NookModel. Expensive media subprocess polling is only responsive while the
+    // expanded music UI is actually visible; compact/background state can update lazily.
+    var isInterfaceActive = false
 
     var selectedSource: AudioSource? { sources.first { $0.bundleID == selectedBundleID } }
     var showLikeButton: Bool {
-        let target = effectiveBundleID.isEmpty ? activeBundleID : effectiveBundleID
+        let target = controlBundleID
         if target == "com.apple.Music" { return isAppleFileTrack }
         return target == "com.netease.163music"
     }
     @Published var isAppleFileTrack: Bool = false
 
     var effectiveBundleID: String { lockedBundleID.isEmpty ? selectedBundleID : lockedBundleID }
+    var controlBundleID: String { lockedBundleID.isEmpty ? activeBundleID : lockedBundleID }
 
     private var prefersAppleMusic: Bool {
         lockedBundleID.isEmpty || lockedBundleID == "com.apple.Music"
@@ -245,19 +340,34 @@ final class MusicPlayerModel: ObservableObject {
     }
 
     init() {
-        // 面板收起时 3 秒轮询一次，展开时 0.5 秒 — 节省电量
-        let t = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        // A one-second scheduler plus Timer tolerance avoids waking the app four times per
+        // second merely to discover that no refresh is due. The progress UI interpolates
+        // locally, so a one-second media snapshot remains visually smooth while open.
+        let t = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self else { return }
-            let panelOpen = NSApp.windows.contains { $0.isVisible && $0.frame.height > 60 }
-            if !panelOpen {
-                if Int(Date().timeIntervalSince1970) % 3 != 0 { return }
-            }
+            guard Date() >= self.suppressAutoRefreshUntil else { return }
+            let minInterval: TimeInterval = self.isInterfaceActive ? 1.0 : 10.0
+            guard Date().timeIntervalSince(self.lastRefreshAt) >= minInterval else { return }
+            self.lastRefreshAt = Date()
             self.refresh()
         }
+        t.tolerance = 0.2
         RunLoop.main.add(t, forMode: .common)
         timer = t
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.refresh() }
     }
+
+    // Blocks the periodic background poll from racing with a button press's own confirm
+    // refreshes, which could otherwise land out of order and flicker the displayed track.
+    private var suppressAutoRefreshUntil: Date = .distantPast
+
+    // Dragging a slider fires onChanged many times a second; spawning a fresh osascript
+    // subprocess for every single one queues them up faster than they can finish, so the
+    // actual volume visibly lags behind the thumb. Throttle the real command to roughly one
+    // per 80ms, but always schedule a trailing call so the final value still lands even if the
+    // drag stops mid-window.
+    private let systemVolumeThrottle = Throttler()
+    private let appleMusicVolumeThrottle = Throttler()
 
     func selectSource(_ source: AudioSource) {
         guard source.bundleID != activeBundleID else {
@@ -277,21 +387,19 @@ final class MusicPlayerModel: ObservableObject {
 
     func refresh() {
         guard !isSwitching else { return }
-        queryAppleMusicSnapshot { [weak self] appleSnapshot in
+        var didApplyMediaRemote = false
+        MediaRemote.getNowPlayingInfo { [weak self] json in
             guard let self else { return }
-            var didApplyMediaRemote = false
-
-            if let appleSnapshot, appleSnapshot.isPlaying, self.prefersAppleMusic {
-                self.applyNowPlaying(json: [:], appleSnapshot: appleSnapshot)
-            }
-
-            MediaRemote.getNowPlayingInfo { [weak self] json in
-                didApplyMediaRemote = true
+            didApplyMediaRemote = true
+            self.queryAppleMusicSnapshot { [weak self] appleSnapshot in
                 self?.applyNowPlaying(json: json, appleSnapshot: appleSnapshot)
             }
+        }
 
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-                guard !didApplyMediaRemote, let self else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+            guard !didApplyMediaRemote, let self else { return }
+            self.queryAppleMusicSnapshot { [weak self] appleSnapshot in
+                guard let self else { return }
                 self.applyNowPlaying(json: [:], appleSnapshot: appleSnapshot)
             }
         }
@@ -299,6 +407,12 @@ final class MusicPlayerModel: ObservableObject {
 
     private func applyNowPlaying(json: [String: Any], appleSnapshot: AppleMusicSnapshot?) {
         updateSources(from: json)
+        // Keep the mixer's Apple Music slider in sync regardless of whether Apple Music is
+        // the currently displayed/primary source — the whole point is being able to adjust
+        // it while something else (NetEase, etc.) is the one shown up top.
+        if let appleSnapshot, appleMusicVolume != appleSnapshot.appVolume {
+            appleMusicVolume = appleSnapshot.appVolume
+        }
 
         var newActive = json["activeBundleID"] as? String ?? ""
         var incomingTitle = json["title"] as? String ?? ""
@@ -311,19 +425,53 @@ final class MusicPlayerModel: ObservableObject {
             incomingArtwork = NSImage(data: data)
         }
 
-        // 暂停时也保留歌曲信息，只有 stopped 才清空
-        if let appleSnapshot, prefersAppleMusic, !appleSnapshot.title.isEmpty {
-            newActive = "com.apple.Music"
-            incomingTitle = appleSnapshot.title
-            incomingArtist = appleSnapshot.artist
-            incomingIsPlaying = appleSnapshot.isPlaying
-            if !appleSnapshot.artworkPath.isEmpty,
-               let fileImage = NSImage(contentsOfFile: appleSnapshot.artworkPath) {
-                incomingArtwork = fileImage
-            }
+        // Only Apple Music and NetEase are ever displayed/controlled. MediaRemote's bundle
+        // resolution can legitimately point at any app (a browser, a video app, etc.) — treat
+        // anything else as if nothing came in at all, rather than showing/controlling it.
+        if !newActive.isEmpty && !Self.preferredSourceIDs.contains(newActive) {
+            newActive = ""
+            incomingTitle = ""
+            incomingArtist = ""
+            incomingArtwork = nil
+            incomingIsPlaying = false
         }
 
-        activeBundleID = newActive
+        // Apple Music exposes richer progress/artwork through AppleScript, but it should not
+        // override another active MediaRemote source such as NetEase.
+        if let appleSnapshot {
+            let shouldUseAppleSnapshot =
+                lockedBundleID == "com.apple.Music"
+                || (lockedBundleID.isEmpty
+                    && prefersAppleMusic
+                    && !appleSnapshot.title.isEmpty
+                    && (newActive.isEmpty || newActive == "com.apple.Music" || incomingTitle.isEmpty))
+            if shouldUseAppleSnapshot {
+                newActive = "com.apple.Music"
+                incomingTitle = appleSnapshot.title
+                incomingArtist = appleSnapshot.artist
+                incomingIsPlaying = appleSnapshot.isPlaying
+                if !appleSnapshot.artworkPath.isEmpty,
+                   let fileImage = NSImage(contentsOfFile: appleSnapshot.artworkPath) {
+                    incomingArtwork = fileImage
+                }
+            }
+        }
+        if shouldKeepHeldPrimary(incomingBundleID: newActive) {
+            activeBundleID = primaryHoldBundleID
+            selectedBundleID = primaryHoldBundleID
+            isPlaying = resolvedPlaybackState(from: false)
+            return
+        }
+
+        // A different, non-playing source should never steal the display from whatever is
+        // actually still playing elsewhere (e.g. Apple Music's stale paused snapshot
+        // shouldn't override NetEase while NetEase is genuinely playing).
+        if !incomingIsPlaying, isPlaying, !activeBundleID.isEmpty, newActive != activeBundleID {
+            return
+        }
+
+        if activeBundleID != newActive { activeBundleID = newActive }
+        updatePrimaryHoldAfterApply(bundleID: newActive, isPlaying: incomingIsPlaying)
         let hasIncomingTrack = !incomingTitle.isEmpty || !incomingArtist.isEmpty
         let hasDisplayedTrack = !title.isEmpty || !artist.isEmpty || artwork != nil
 
@@ -348,20 +496,35 @@ final class MusicPlayerModel: ObservableObject {
 
         // 只有收到有效歌名才更新，空歌名时保留上一首信息（暂停/切换瞬间）
         guard !incomingTitle.isEmpty else {
-            isPlaying = false
+            if let pending = pendingPlayState, Date() < pendingPlayStateUntil {
+                isPlaying = pending
+            } else {
+                pendingPlayState = nil
+                isPlaying = false
+            }
             return
         }
 
-        let trackChanged = incomingTitle != title || incomingArtist != artist
-        title = incomingTitle
-        artist = incomingArtist
-        isPlaying = incomingIsPlaying
+        let incomingTrackKey = "\(incomingTitle)|\(incomingArtist)"
+        if Date() < pendingTrackChangeUntil && incomingTrackKey == suppressedTrackKey {
+            isPlaying = resolvedPlaybackState(from: incomingIsPlaying)
+            return
+        }
+        if Date() >= pendingTrackChangeUntil {
+            pendingTrackChangeUntil = .distantPast
+            suppressedTrackKey = ""
+        }
 
-        if let img = incomingArtwork {
+        let trackChanged = incomingTitle != title || incomingArtist != artist
+        if title != incomingTitle { title = incomingTitle }
+        if artist != incomingArtist { artist = incomingArtist }
+        let resolvedIsPlaying = resolvedPlaybackState(from: incomingIsPlaying)
+        if isPlaying != resolvedIsPlaying { isPlaying = resolvedIsPlaying }
+
+        if let img = incomingArtwork, trackChanged || artwork == nil {
             artwork = img
             itunesFetchKey = "skip"  // 已有封面，阻止飞行中的 iTunes 请求覆盖
         } else if trackChanged {
-            artwork = nil
             itunesFetchKey = ""
             if !incomingTitle.isEmpty {
                 fetchArtworkFromItunes(title: incomingTitle, artist: incomingArtist)
@@ -374,24 +537,30 @@ final class MusicPlayerModel: ObservableObject {
                 playbackPosition = snap.position
                 trackDuration = snap.duration
             }
-            volume = snap.volume
+            if volume != snap.volume { volume = snap.volume }
         } else if let pos = json["position"] as? Double, let dur = json["duration"] as? Double {
             playbackPosition = pos
             trackDuration = dur
         }
 
-        if selectedBundleID.isEmpty || !sources.contains(where: { $0.bundleID == selectedBundleID }) || newActive == "com.apple.Music" {
+        if !newActive.isEmpty && lockedBundleID.isEmpty && incomingIsPlaying {
+            selectedBundleID = newActive
+        } else if selectedBundleID.isEmpty || !sources.contains(where: { $0.bundleID == selectedBundleID }) || newActive == "com.apple.Music" {
             selectedBundleID = newActive
         }
 
-        let activeSource = effectiveBundleID.isEmpty ? activeBundleID : effectiveBundleID
+        let activeSource = controlBundleID
         if activeSource == "com.netease.163music" || activeSource == "com.apple.Music" {
             if trackChanged { refreshLikeState() }
         } else {
             isLiked = false
         }
 
-        refreshShuffleRepeatState()
+        // Shuffle/repeat changes rarely and controls already request an explicit refresh.
+        // Do not launch another osascript process for every now-playing snapshot.
+        if trackChanged || Date().timeIntervalSince(lastShuffleRepeatRefreshAt) >= 10 {
+            refreshShuffleRepeatState()
+        }
     }
 
     private func updateSources(from json: [String: Any]) {
@@ -410,7 +579,8 @@ final class MusicPlayerModel: ObservableObject {
             byID[bid] = AudioSource(bundleID: bid, displayName: Self.preferredSourceNames[bid] ?? bid)
         }
 
-        sources = Self.preferredSourceIDs.compactMap { byID[$0] }
+        let updatedSources = Self.preferredSourceIDs.compactMap { byID[$0] }
+        if sources != updatedSources { sources = updatedSources }
     }
 
     private var itunesFetchKey: String = ""
@@ -485,7 +655,8 @@ final class MusicPlayerModel: ObservableObject {
                 set dur to duration of current track
             end try
             set vol to output volume of (get volume settings)
-            return stateName & "\t" & trackName & "\t" & artistName & "\t" & artPath & "\t" & (pos as text) & "\t" & (dur as text) & "\t" & (vol as text)
+            set appVol to sound volume
+            return stateName & "\t" & trackName & "\t" & artistName & "\t" & artPath & "\t" & (pos as text) & "\t" & (dur as text) & "\t" & (vol as text) & "\t" & (appVol as text)
         end tell
         """
 
@@ -506,7 +677,8 @@ final class MusicPlayerModel: ObservableObject {
                     artworkPath: parts.count >= 4 ? parts[3] : "",
                     position: parts.count >= 6 ? Double(parts[4]) ?? 0 : 0,
                     duration: parts.count >= 6 ? Double(parts[5]) ?? 0 : 0,
-                    volume: parts.count >= 7 ? (Double(parts[6]) ?? 50) / 100.0 : 0.5
+                    volume: parts.count >= 7 ? (Double(parts[6]) ?? 50) / 100.0 : 0.5,
+                    appVolume: parts.count >= 8 ? (Double(parts[7]) ?? 100) / 100.0 : 1.0
                 )
             )
         }
@@ -536,7 +708,7 @@ final class MusicPlayerModel: ObservableObject {
     }
 
     func toggleLike() {
-        let target = effectiveBundleID.isEmpty ? activeBundleID : effectiveBundleID
+        let target = controlBundleID
         if target == "com.apple.Music" {
             let script = """
             tell application "Music"
@@ -580,7 +752,7 @@ final class MusicPlayerModel: ObservableObject {
     }
 
     func refreshLikeState() {
-        let target = effectiveBundleID.isEmpty ? activeBundleID : effectiveBundleID
+        let target = controlBundleID
         if target == "com.apple.Music" {
             let script = """
             tell application "Music"
@@ -627,7 +799,8 @@ final class MusicPlayerModel: ObservableObject {
     }
 
     func refreshShuffleRepeatState() {
-        let target = effectiveBundleID.isEmpty ? activeBundleID : effectiveBundleID
+        lastShuffleRepeatRefreshAt = Date()
+        let target = controlBundleID
         if target == "com.apple.Music" {
             runOsascript("""
             tell application "Music"
@@ -653,7 +826,7 @@ final class MusicPlayerModel: ObservableObject {
     }
 
     func seek(to position: Double) {
-        let target = effectiveBundleID.isEmpty ? activeBundleID : effectiveBundleID
+        let target = controlBundleID
         if target == "com.apple.Music" {
             runOsascript("tell application \"Music\" to set player position to \(position)")
             playbackPosition = position
@@ -661,41 +834,147 @@ final class MusicPlayerModel: ObservableObject {
     }
 
     func setVolume(_ v: Double) {
-        let pct = Int(v * 100)
-        runOsascript("set volume output volume \(pct)")
-        volume = v
+        volume = v  // instant slider feedback, independent of the throttled command below
+        systemVolumeThrottle.run { [weak self] in
+            self?.runOsascript("set volume output volume \(Int(v * 100))")
+        }
+    }
+
+    func setAppleMusicVolume(_ v: Double) {
+        appleMusicVolume = v  // instant slider feedback, independent of the throttled command below
+        appleMusicVolumeThrottle.run { [weak self] in
+            self?.runOsascript("tell application \"Music\" to set sound volume to \(Int(v * 100))")
+        }
+    }
+
+    private func resolvedPlaybackState(from incoming: Bool) -> Bool {
+        guard let pending = pendingPlayState else { return incoming }
+        if incoming == pending || Date() >= pendingPlayStateUntil {
+            pendingPlayState = nil
+            return incoming
+        }
+        return pending
+    }
+
+    private func holdPrimarySource(_ bundleID: String, duration: TimeInterval) {
+        guard !bundleID.isEmpty else { return }
+        primaryHoldBundleID = bundleID
+        primaryHoldUntil = Date().addingTimeInterval(duration)
+    }
+
+    private func shouldKeepHeldPrimary(incomingBundleID: String) -> Bool {
+        guard Date() < primaryHoldUntil,
+              !primaryHoldBundleID.isEmpty,
+              primaryHoldBundleID != "com.apple.Music",
+              activeBundleID == primaryHoldBundleID,
+              incomingBundleID == "com.apple.Music",
+              !title.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private func updatePrimaryHoldAfterApply(bundleID: String, isPlaying: Bool) {
+        if Date() >= primaryHoldUntil {
+            primaryHoldBundleID = ""
+            primaryHoldUntil = .distantPast
+        }
+
+        if !bundleID.isEmpty, bundleID != "com.apple.Music", isPlaying {
+            holdPrimarySource(bundleID, duration: 12)
+        } else if bundleID == "com.apple.Music", Date() >= primaryHoldUntil {
+            primaryHoldBundleID = ""
+        }
     }
 
     private func ensureActiveSource(then work: @escaping () -> Void) {
-        let target = effectiveBundleID
-        if !target.isEmpty && target != activeBundleID {
-            MediaRemote.activateApp(bundleID: target)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
-        } else {
+        // MRMediaRemoteSendCommand is NOT app-targeted — it always goes to whatever macOS's
+        // own NowPlaying arbitration currently considers active, which can still be a browser
+        // genuinely producing audio even while our card displays Apple Music (activeBundleID
+        // reflects what we chose to *show*, not necessarily who macOS thinks owns NowPlaying
+        // right now). Previously this skipped activateApp whenever target == activeBundleID,
+        // assuming "already active, no need" — but that assumption is exactly what lets the
+        // command silently land on the wrong app. Always (re)activate the target first.
+        let target = controlBundleID
+        guard !target.isEmpty else {
             work()
+            return
+        }
+        MediaRemote.activateApp(bundleID: target)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+    }
+
+    private func beginPendingTrackChange() {
+        suppressedTrackKey = "\(title)|\(artist)"
+        pendingTrackChangeUntil = Date().addingTimeInterval(2.2)
+        suppressAutoRefreshUntil = Date().addingTimeInterval(2.9)
+    }
+
+    private func scheduleTrackChangeRefreshes() {
+        for delay in [0.08, 0.16, 0.28, 0.45, 0.70, 1.05, 1.55, 2.10] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self.refresh() }
         }
     }
 
     func togglePlayPause() {
-        ensureActiveSource {
-            MediaRemote.sendCommand(MediaRemote.cmdTogglePlayPause)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.refresh() }
+        let targetState = !isPlaying
+        let targetBundleID = controlBundleID
+        if !targetState, !targetBundleID.isEmpty, targetBundleID != "com.apple.Music" {
+            holdPrimarySource(targetBundleID, duration: 18)
+        } else if targetBundleID == "com.apple.Music" {
+            primaryHoldBundleID = ""
+            primaryHoldUntil = .distantPast
+        }
+        pendingPlayState = targetState
+        pendingPlayStateUntil = Date().addingTimeInterval(1.4)
+        isPlaying = targetState
+        suppressAutoRefreshUntil = Date().addingTimeInterval(1.9)
+        let scheduleConfirms = {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { self.refresh() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { self.refresh() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.15) { self.refresh() }
+        }
+        if targetBundleID == "com.apple.Music" {
+            // AppleScript addresses Music.app directly by name — unlike
+            // MRMediaRemoteSendCommand (system-wide, routed to whatever macOS's own
+            // NowPlaying arbitration currently favors, e.g. a browser that's actually
+            // producing audio), this can never land on the wrong app.
+            runOsascript("tell application \"Music\" to playpause")
+            scheduleConfirms()
+        } else {
+            ensureActiveSource {
+                MediaRemote.sendCommand(MediaRemote.cmdTogglePlayPause)
+                scheduleConfirms()
+            }
         }
     }
+
     func nextTrack() {
-        ensureActiveSource {
-            MediaRemote.sendCommand(MediaRemote.cmdNextTrack)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.refresh() }
+        beginPendingTrackChange()
+        if controlBundleID == "com.apple.Music" {
+            runOsascript("tell application \"Music\" to next track")
+            scheduleTrackChangeRefreshes()
+        } else {
+            ensureActiveSource {
+                MediaRemote.sendCommand(MediaRemote.cmdNextTrack)
+                self.scheduleTrackChangeRefreshes()
+            }
         }
     }
     func previousTrack() {
-        ensureActiveSource {
-            MediaRemote.sendCommand(MediaRemote.cmdPreviousTrack)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { self.refresh() }
+        beginPendingTrackChange()
+        if controlBundleID == "com.apple.Music" {
+            runOsascript("tell application \"Music\" to previous track")
+            scheduleTrackChangeRefreshes()
+        } else {
+            ensureActiveSource {
+                MediaRemote.sendCommand(MediaRemote.cmdPreviousTrack)
+                self.scheduleTrackChangeRefreshes()
+            }
         }
     }
     func toggleShuffle() {
-        let target = effectiveBundleID
+        let target = controlBundleID
         if target == "com.apple.Music" || (target.isEmpty && activeBundleID == "com.apple.Music") {
             runOsascript("""
             tell application "Music"
@@ -727,7 +1006,7 @@ final class MusicPlayerModel: ObservableObject {
     }
 
     func toggleRepeat() {
-        let target = effectiveBundleID
+        let target = controlBundleID
         if target == "com.apple.Music" || (target.isEmpty && activeBundleID == "com.apple.Music") {
             runOsascript("""
             tell application "Music"
@@ -769,7 +1048,7 @@ final class MusicPlayerModel: ObservableObject {
 
 // MARK: -
 
-enum NookTab { case files, music, pinned, recent }
+enum NookTab { case files, music, pinned, recent, links, linkGroups }
 
 enum DisplayMode: String {
     case all
@@ -790,34 +1069,61 @@ private enum NookLayout {
     static let compactSideBow: CGFloat = 1.4
     static let compactShoulderSize: CGFloat = 12   // concave shoulder arc radius
     static var compactTotalWidth: CGFloat { compactWidth + compactShoulderSize * 2 }
+    static let notchedCompactWidth: CGFloat = 268
+    static let notchedCompactHeight: CGFloat = 34
     static let expandedWidth: CGFloat = 720
     static let expandedHeight: CGFloat = 272
     static let expandedContentWidth: CGFloat = 660
     static let expandedContentHeight: CGFloat = 254
+    // The music tab is now a single card (~158pt) — much shorter than even the file-list
+    // tab's now-trimmed default, so it gets its own smaller budget instead of leaving a big
+    // empty gap below the card. Keeps the same 18pt chrome/content delta as the defaults above.
+    static let musicExpandedHeight: CGFloat = 285
+    static let musicExpandedContentHeight: CGFloat = 267
+    static let expandedNotchClearance: CGFloat = 28
+    // Was 58 — that shrank the "stay expanded" hover zone so much it excluded the whole bottom
+    // stats bar, which used to be non-interactive. Now that it holds a clickable dark/light
+    // toggle, hovering over that button fell outside the zone and collapsed the panel out from
+    // under the cursor. Trimmed down to just the panel's outer shadow margin instead.
+    static let expandedHoverBottomTrim: CGFloat = 10
     static let minExpandedScale: CGFloat = 0.84
     static let fullSizeScreenWidth: CGFloat = 1760
 }
 
 struct NookPanelMetrics: Equatable {
     let scale: CGFloat
+    let hasPhysicalNotch: Bool
     let topContentInset: CGFloat
+    let compactWidth: CGFloat
+    let compactHeight: CGFloat
+    let compactTotalWidth: CGFloat
     let rawContentHeight: CGFloat   // pre-scale frame height (grows with menu bar)
     let expandedWidth: CGFloat
     let expandedHeight: CGFloat
     let expandedContentWidth: CGFloat
     let expandedContentHeight: CGFloat
 
-    static let standard = NookPanelMetrics(scale: 1, topContentInset: 16)
+    static let standard = NookPanelMetrics(scale: 1, hasPhysicalNotch: false, topContentInset: 16)
 
-    init(scale: CGFloat, topContentInset: CGFloat) {
+    init(
+        scale: CGFloat,
+        hasPhysicalNotch: Bool,
+        topContentInset: CGFloat,
+        baseExpandedHeight: CGFloat = NookLayout.expandedHeight,
+        baseExpandedContentHeight: CGFloat = NookLayout.expandedContentHeight
+    ) {
         self.scale = scale
+        self.hasPhysicalNotch = hasPhysicalNotch
         self.topContentInset = topContentInset
+        self.compactWidth = hasPhysicalNotch ? NookLayout.notchedCompactWidth : NookLayout.compactWidth
+        self.compactHeight = hasPhysicalNotch ? NookLayout.notchedCompactHeight : NookLayout.compactHeight
+        self.compactTotalWidth = hasPhysicalNotch ? NookLayout.notchedCompactWidth : NookLayout.compactTotalWidth
         let extraTop = max(0, topContentInset - 16)
-        self.rawContentHeight = NookLayout.expandedContentHeight + extraTop
+        self.rawContentHeight = baseExpandedContentHeight + extraTop
         self.expandedWidth = NookLayout.expandedWidth * scale
-        self.expandedHeight = (NookLayout.expandedHeight + extraTop) * scale
+        self.expandedHeight = (baseExpandedHeight + extraTop) * scale
         self.expandedContentWidth = NookLayout.expandedContentWidth * scale
-        self.expandedContentHeight = (NookLayout.expandedContentHeight + extraTop) * scale
+        self.expandedContentHeight = (baseExpandedContentHeight + extraTop) * scale
     }
 }
 
@@ -854,13 +1160,17 @@ final class AppSettings: ObservableObject {
         let plistURL = launchAgentsDir.appendingPathComponent("\(plistName).plist")
         let bundledExecPath = Bundle.main.executablePath
             ?? ProcessInfo.processInfo.arguments[0]
-        let installedAppPath = "/Applications/ynotch.app"
+        let currentBundleURL = Bundle.main.bundleURL
+        let installedAppPaths = ["/Applications/ynotch.app", "/Applications/NotchShelf.app"]
         let programArguments: [String]
-        if FileManager.default.fileExists(atPath: installedAppPath) {
+        if currentBundleURL.pathExtension == "app" {
+            programArguments = ["/usr/bin/open", currentBundleURL.path]
+        } else if let installedAppPath = installedAppPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) {
             programArguments = ["/usr/bin/open", installedAppPath]
         } else {
             programArguments = [bundledExecPath]
         }
+        let launchDomain = "gui/\(getuid())"
 
         if enable {
             try? FileManager.default.createDirectory(at: launchAgentsDir, withIntermediateDirectories: true)
@@ -873,17 +1183,20 @@ final class AppSettings: ObservableObject {
             if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
                 try? data.write(to: plistURL)
             }
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            p.arguments = ["load", plistURL.path]
-            try? p.run(); p.waitUntilExit()
+            runLaunchctl(["bootout", launchDomain, plistURL.path])
+            runLaunchctl(["bootstrap", launchDomain, plistURL.path])
         } else {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            p.arguments = ["unload", plistURL.path]
-            try? p.run(); p.waitUntilExit()
+            runLaunchctl(["bootout", launchDomain, plistURL.path])
             try? FileManager.default.removeItem(at: plistURL)
         }
+    }
+
+    private func runLaunchctl(_ arguments: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = arguments
+        try? p.run()
+        p.waitUntilExit()
     }
 
     init() {
@@ -1039,6 +1352,33 @@ final class DragState {
     }
 }
 
+// MARK: - MenuTrackingState（右键菜单打开期间禁止面板收起）
+
+// SwiftUI's .contextMenu opens a plain NSMenu that is neither a sheet nor a child window of
+// the panel, so none of the existing "don't collapse" guards (isKeyWindow / attachedSheet /
+// childWindows) catch it. While the menu is tracking, moving the mouse down through its items
+// naturally leaves the panel's hover zone, so the hover-poll timer (which keeps firing even
+// during menu tracking, since it's scheduled on .common run loop modes) was collapsing the
+// panel out from under an open menu. NSMenu.didBeginTrackingNotification/didEndTrackingNotification
+// are posted globally for any menu, regardless of what created it — the same reliable,
+// notification-driven approach already used for DragState instead of polling heuristics.
+final class MenuTrackingState {
+    static let shared = MenuTrackingState()
+    var isMenuOpen = false
+}
+
+// NookRootView has a catch-all .onTapGesture that toggles the panel expanded/collapsed on any
+// click not otherwise consumed — meant for tapping empty background, or the compact pill itself.
+// SwiftUI Buttons normally swallow a click before it bubbles up to that ancestor gesture. FilePill
+// no longer uses a Button (a raw NSView driving native drag-and-drop replaced it, see
+// FileDragSourceView) and that native view doesn't signal SwiftUI's gesture system that the click
+// was handled, so every pill tap was also toggling the whole panel closed. This flag lets
+// FileDragSourceView explicitly suppress the very next root-level tap it would otherwise leak into.
+final class PillInteractionState {
+    static let shared = PillInteractionState()
+    var suppressNextRootTap = false
+}
+
 // MARK: - NookModel
 
 final class NookModel: ObservableObject {
@@ -1046,12 +1386,16 @@ final class NookModel: ObservableObject {
     @Published var stagedFiles: [URL] = []
     @Published var pinnedPanelID: UUID?
     @Published var panelMetrics: [UUID: NookPanelMetrics] = [:]
+    @Published var isSelectingFiles = false
     let settings: AppSettings
     let musicPlayer = MusicPlayerModel()
     let recentFiles = RecentFilesModel()
     let finderFavorites = FinderFavoritesModel()
+    let quickLinks = QuickLinksModel()
     var resizeHandler: ((UUID, Bool) -> Void)?
     var makePanelKeyHandler: ((UUID) -> Void)?
+    var tabChangeHandler: ((UUID, NookTab) -> Void)?
+    private var activeTabByPanel: [UUID: NookTab] = [:]
 
     init(settings: AppSettings) {
         self.settings = settings
@@ -1069,12 +1413,24 @@ final class NookModel: ObservableObject {
         panelMetrics[panelID] ?? .standard
     }
 
+    func activeTab(for panelID: UUID) -> NookTab {
+        activeTabByPanel[panelID] ?? .files
+    }
+
+    func setActiveTab(_ tab: NookTab, for panelID: UUID) {
+        guard activeTabByPanel[panelID] != tab else { return }
+        activeTabByPanel[panelID] = tab
+        updateMusicPollingState()
+        tabChangeHandler?(panelID, tab)
+    }
+
     func setExpanded(_ expanded: Bool, for panelID: UUID) {
         if expanded {
             expandedPanelID = panelID
         } else if expandedPanelID == panelID {
             expandedPanelID = nil
         }
+        updateMusicPollingState()
         resizeHandler?(panelID, isExpanded(panelID))
     }
 
@@ -1085,6 +1441,7 @@ final class NookModel: ObservableObject {
             pinnedPanelID = panelID
             expandedPanelID = panelID
         }
+        updateMusicPollingState()
         resizeHandler?(panelID, isExpanded(panelID))
     }
 
@@ -1095,11 +1452,18 @@ final class NookModel: ObservableObject {
         if expandedPanelID == panelID {
             expandedPanelID = nil
         }
+        updateMusicPollingState()
         resizeHandler?(panelID, false)
+    }
+
+    private func updateMusicPollingState() {
+        let visiblePanelID = pinnedPanelID ?? expandedPanelID
+        musicPlayer.isInterfaceActive = visiblePanelID.map { activeTab(for: $0) == .music } ?? false
     }
 
     func addFiles(urls: [URL], from panelID: UUID? = nil) {
         guard !urls.isEmpty else { return }
+        snapshotForUndo()
         for url in urls where !stagedFiles.contains(url) {
             stagedFiles.append(url)
         }
@@ -1131,11 +1495,46 @@ final class NookModel: ObservableObject {
     }
 
     func remove(_ url: URL) {
+        snapshotForUndo()
         stagedFiles.removeAll { $0 == url }
     }
 
+    func remove(urls: Set<URL>) {
+        snapshotForUndo()
+        stagedFiles.removeAll { urls.contains($0) }
+    }
+
     func clearAll() {
+        guard !stagedFiles.isEmpty else { return }
+        snapshotForUndo()
         stagedFiles.removeAll()
+    }
+
+    private var stagedFilesUndoStack: [[URL]] = []
+    private var stagedFilesRedoStack: [[URL]] = []
+    private let stagedFilesUndoDepth = 20
+
+    private func snapshotForUndo() {
+        stagedFilesUndoStack.append(stagedFiles)
+        if stagedFilesUndoStack.count > stagedFilesUndoDepth {
+            stagedFilesUndoStack.removeFirst()
+        }
+        stagedFilesRedoStack.removeAll()
+    }
+
+    var canUndoStagedFiles: Bool { !stagedFilesUndoStack.isEmpty }
+    var canRedoStagedFiles: Bool { !stagedFilesRedoStack.isEmpty }
+
+    func undoStagedFiles() {
+        guard let previous = stagedFilesUndoStack.popLast() else { return }
+        stagedFilesRedoStack.append(stagedFiles)
+        stagedFiles = previous
+    }
+
+    func redoStagedFiles() {
+        guard let next = stagedFilesRedoStack.popLast() else { return }
+        stagedFilesUndoStack.append(stagedFiles)
+        stagedFiles = next
     }
 
     func copyFile(_ url: URL) {
@@ -1162,6 +1561,17 @@ final class NookModel: ObservableObject {
     func quit() {
         NSApp.terminate(nil)
     }
+
+    func restart() {
+        // Spawn a detached helper that waits for this process to fully exit (releasing the
+        // single-instance lock) before relaunching the same executable, then terminate.
+        guard let executablePath = Bundle.main.executablePath else { return }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/sh")
+        task.arguments = ["-c", "sleep 1; open -n \"\(executablePath)\""]
+        try? task.run()
+        NSApp.terminate(nil)
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -1176,48 +1586,91 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings = AppSettings()
     private lazy var model = NookModel(settings: settings)
     private var panels: [ScreenPanel] = []
-    private var hoverTimer: Timer?
+    private var hoverSafetyTimer: Timer?
+    private var globalMouseMonitor: Any?
+    private var localMouseMonitor: Any?
     private var frameTimers: [UUID: Timer] = [:]
     private var collapseWork: [UUID: DispatchWorkItem] = [:]
     private var settingsWindow: NSWindow?
     private var manualRevealUntil: Date = .distantPast
 
     private func compactSizeForScreen(_ screen: NSScreen) -> NSSize {
-        NSSize(width: NookLayout.compactWidth, height: NookLayout.compactHeight)
+        let metrics = panelMetrics(for: screen)
+        return NSSize(width: metrics.compactTotalWidth, height: metrics.compactHeight)
     }
 
-    private func panelMetrics(for screen: NSScreen) -> NookPanelMetrics {
+    private func panelMetrics(for screen: NSScreen, activeTab: NookTab = .files) -> NookPanelMetrics {
         let rawScale = screen.frame.width / NookLayout.fullSizeScreenWidth
         let scale = min(1, max(NookLayout.minExpandedScale, rawScale))
-        // menuBarHeight = 菜单栏+刘海占用高度，确保 tab 栏显示在其下方
+        let hasPhysicalNotch = hasPhysicalNotch(on: screen)
+        // menuBarHeight includes the notched menu bar area; only built-in notch displays need extra clearance.
         let menuBarHeight = screen.frame.maxY - screen.visibleFrame.maxY
-        let topContentInset: CGFloat = screen.safeAreaInsets.top > 0
-            ? max(16, menuBarHeight - CGFloat(NookLayout.topOverlap) + 6)
+        let topContentInset: CGFloat = hasPhysicalNotch
+            ? max(16, menuBarHeight + NookLayout.expandedNotchClearance)
             : 8
-        return NookPanelMetrics(scale: scale, topContentInset: topContentInset)
+        if activeTab == .music {
+            return NookPanelMetrics(
+                scale: scale,
+                hasPhysicalNotch: hasPhysicalNotch,
+                topContentInset: topContentInset,
+                baseExpandedHeight: NookLayout.musicExpandedHeight,
+                baseExpandedContentHeight: NookLayout.musicExpandedContentHeight
+            )
+        }
+        return NookPanelMetrics(scale: scale, hasPhysicalNotch: hasPhysicalNotch, topContentInset: topContentInset)
+    }
+
+    private func hasPhysicalNotch(on screen: NSScreen) -> Bool {
+        let screenName = screen.localizedName.lowercased()
+        let isBuiltInDisplay = screenName.contains("built-in") || screenName.contains("built in")
+        return isBuiltInDisplay && screen.safeAreaInsets.top > 0
     }
 
     // Compact notch: attached to the physical top edge with only the bottom corners rounded.
     private func compactFrame(on screen: NSScreen) -> NSRect {
         let sf = screen.frame
-        let totalW = NookLayout.compactTotalWidth
+        let metrics = panelMetrics(for: screen)
+        let y = metrics.hasPhysicalNotch
+            ? sf.maxY - metrics.compactHeight
+            : sf.maxY - metrics.compactHeight + NookLayout.topOverlap
         return NSRect(
-            x: sf.midX - totalW / 2,
-            y: sf.maxY - NookLayout.compactHeight + NookLayout.topOverlap,
-            width: totalW,
-            height: NookLayout.compactHeight
+            x: sf.midX - metrics.compactTotalWidth / 2,
+            y: y,
+            width: metrics.compactTotalWidth,
+            height: metrics.compactHeight
         )
     }
 
-    // Expanded panel: sits just below menu bar, centered
-    private func expandedFrame(on screen: NSScreen) -> NSRect {
-        let sf = screen.frame
+    private func compactHoverZone(on screen: NSScreen) -> NSRect {
+        let frame = compactFrame(on: screen)
         let metrics = panelMetrics(for: screen)
+        return metrics.hasPhysicalNotch
+            ? frame.insetBy(dx: -12, dy: -10)
+            : frame.insetBy(dx: -8, dy: -6)
+    }
+
+    // Expanded panel stays anchored near the notch for stable tab switching.
+    private func expandedFrame(on screen: NSScreen, panelID: UUID) -> NSRect {
+        let sf = screen.frame
+        let metrics = panelMetrics(for: screen, activeTab: model.activeTab(for: panelID))
         return NSRect(
             x: sf.midX - metrics.expandedWidth / 2,
             y: sf.maxY - metrics.expandedHeight,
             width: metrics.expandedWidth,
-            height: metrics.expandedHeight + NookLayout.topOverlap
+            height: metrics.expandedHeight
+        )
+    }
+
+    private func expandedHoverZone(on screen: NSScreen) -> NSRect {
+        let sf = screen.frame
+        let metrics = panelMetrics(for: screen)
+        let bottomTrim = NookLayout.expandedHoverBottomTrim * metrics.scale
+        let height = max(1, metrics.expandedContentHeight - bottomTrim)
+        return NSRect(
+            x: sf.midX - metrics.expandedContentWidth / 2,
+            y: sf.maxY - height,
+            width: metrics.expandedContentWidth,
+            height: height
         )
     }
 
@@ -1243,26 +1696,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func topAnchoredFrame(size: NSSize, on screen: NSScreen) -> NSRect {
-        // kept for compatibility — routes to correct function
-        if size.width <= NookLayout.compactWidth + 10 {
-            return compactFrame(on: screen)
-        }
-        return expandedFrame(on: screen)
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        setupMainMenu()
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleRevealNotification),
+            name: SingleInstanceLock.revealNotification,
+            object: nil
+        )
         createPanels()
         observeSettings()
+        observeScreenChanges()
+        observeMenuTracking()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
             self?.revealMainPanel()
         }
     }
 
+    private func observeMenuTracking() {
+        NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MenuTrackingState.shared.isMenuOpen = true
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSMenu.didEndTrackingNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MenuTrackingState.shared.isMenuOpen = false
+        }
+    }
+
+    // Each panel holds a `weak var screen: NSScreen?`. macOS invalidates and rebuilds its
+    // entire NSScreen.screens array on essentially any display reconfiguration — connecting or
+    // disconnecting an external monitor, resolution change, arrangement change — even for a
+    // screen that didn't itself change. Without this observer, that weak reference silently
+    // goes nil, every `guard let screen = entry.screen else { ... }` check starts skipping that
+    // panel, and it stops responding to hover/clicks — while no panel is ever created for a
+    // newly connected display either, since nothing re-runs createPanels().
+    private func observeScreenChanges() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleScreenParametersChanged() {
+        createPanels()
+    }
+
+    // 无主菜单栏的 accessory app 默认不会响应 Cmd+C/V/X/A —— 需要一个（即使不可见的）
+    // Edit 菜单来让系统把这些按键等价物路由给文本框的 first responder。
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         revealMainPanel()
         return true
+    }
+
+    @objc private func handleRevealNotification() {
+        revealMainPanel()
     }
 
     private func revealMainPanel() {
@@ -1273,7 +1788,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         entry.panel.orderFrontRegardless()
         model.setExpanded(true, for: entry.id)
-        resizePanel(entry.panel, id: entry.id, to: expandedFrame(on: screen), on: screen, expanded: true, duration: 0.18)
+        resizePanel(entry.panel, id: entry.id, to: expandedFrame(on: screen, panelID: entry.id), on: screen, expanded: true, duration: 0.18)
     }
 
     private func createPanels() {
@@ -1290,18 +1805,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                   let entry = self.panels.first(where: { $0.id == panelID }),
                   let screen = entry.screen
             else { return }
-            let frame = expanded ? self.expandedFrame(on: screen) : self.compactFrame(on: screen)
+            let frame = expanded ? self.expandedFrame(on: screen, panelID: panelID) : self.compactFrame(on: screen)
             let strength = self.settings.animationStrength
-            let duration: TimeInterval
+            var duration: TimeInterval
             switch strength {
             case .off:
                 duration = 0
             case .gentle:
-                duration = expanded ? 0.22 : 0.16
+                duration = expanded ? 0.15 : 0.13
             case .standard:
-                duration = expanded ? 0.31 : 0.21
+                duration = expanded ? 0.19 : 0.16
             }
             self.resizePanel(entry.panel, id: panelID, to: frame, on: screen, expanded: expanded, duration: duration)
+        }
+
+        // Re-sizes an already-expanded panel in place when its active tab changes (e.g.
+        // switching to the much-shorter music tab), rather than only on expand/collapse.
+        model.tabChangeHandler = { [weak self] panelID, tab in
+            guard let self,
+                  let entry = self.panels.first(where: { $0.id == panelID }),
+                  let screen = entry.screen,
+                  self.model.isExpanded(panelID)
+            else { return }
+            self.model.panelMetrics[panelID] = self.panelMetrics(for: screen, activeTab: tab)
+            let duration: TimeInterval = self.settings.animationStrength == .off ? 0 : 0.18
+            self.resizePanel(entry.panel, id: panelID, to: self.expandedFrame(on: screen, panelID: panelID), on: screen, expanded: true, duration: duration)
         }
 
         model.makePanelKeyHandler = { [weak self] panelID in
@@ -1311,7 +1839,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             entry.panel.makeKeyAndOrderFront(nil)
         }
 
-        startHoverPolling()
+        startHoverMonitoring()
     }
 
     private func activeScreens() -> [NSScreen] {
@@ -1395,56 +1923,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panels.append(ScreenPanel(id: panelID, screen: screen, panel: panel))
     }
 
-    private func startHoverPolling() {
-        hoverTimer?.invalidate()
-        // 收起时 80ms 轮询，展开时 32ms — 大幅降低 CPU 占用
-        hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.032, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            // 所有面板都收起时降到 80ms 轮询节省电量
-            let anyExpanded = self.model.expandedPanelID != nil
-            if !anyExpanded {
-                // 跳过 ~60% 的 tick，等效 ~80ms 间隔
-                if Int(Date().timeIntervalSince1970 * 1000) % 3 != 0 { return }
-            }
-            let mouse = NSEvent.mouseLocation
-            for entry in self.panels {
+    private func startHoverMonitoring() {
+        hoverSafetyTimer?.invalidate()
+        if let globalMouseMonitor { NSEvent.removeMonitor(globalMouseMonitor) }
+        if let localMouseMonitor { NSEvent.removeMonitor(localMouseMonitor) }
+
+        // Mouse movement is already delivered by WindowServer. React to those events instead
+        // of polling the cursor 60 times a second while it is completely stationary.
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        ) { [weak self] _ in
+            DispatchQueue.main.async { self?.updateHoverState() }
+        }
+        localMouseMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        ) { [weak self] event in
+            self?.updateHoverState()
+            return event
+        }
+
+        // A low-frequency safety pass handles edge cases such as a drag/menu ending without a
+        // final mouse-move event. Timer tolerance lets macOS coalesce this wake-up.
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.updateHoverState()
+        }
+        timer.tolerance = 0.25
+        RunLoop.main.add(timer, forMode: .common)
+        hoverSafetyTimer = timer
+        updateHoverState()
+    }
+
+    private func updateHoverState() {
+        let mouse = NSEvent.mouseLocation
+        for entry in panels {
                 guard let screen = entry.screen else { continue }
 
-                let compactZone  = self.compactFrame(on: screen)
-                let expandedZone = self.expandedFrame(on: screen).insetBy(dx: -20, dy: -16)
+                let compactZone = self.compactHoverZone(on: screen)
+                let expandedZone = self.model.isExpanded(entry.id)
+                    ? entry.panel.frame.insetBy(dx: -10, dy: -10)
+                    : self.expandedHoverZone(on: screen)
 
                 let currentlyExpanded = self.model.isExpanded(entry.id)
                 let inZone = currentlyExpanded
-                    ? expandedZone.contains(mouse)
+                    ? (expandedZone.contains(mouse) || compactZone.contains(mouse))
                     : compactZone.contains(mouse)
-                let shouldExpand = self.model.isPinned(entry.id) || inZone
+                // 热键/dock 触发的"手动展开"（revealMainPanel）之后，鼠标往往还停在别的 App 上，
+                // 不给几秒缓冲期的话，展开的下一帧就会因为"鼠标不在区域内"被判定收起——
+                // 这段时间内先别收，等用户把鼠标移过来。
+                let inManualRevealGrace = Date() < manualRevealUntil
+                let shouldExpand = model.isPinned(entry.id) || inZone || inManualRevealGrace
 
                 if shouldExpand && !currentlyExpanded {
-                    self.collapseWork[entry.id]?.cancel()
-                    self.collapseWork[entry.id] = nil
-                    self.model.setExpanded(true, for: entry.id)
+                    collapseWork[entry.id]?.cancel()
+                    collapseWork[entry.id] = nil
+                    model.setExpanded(true, for: entry.id)
                 } else if !shouldExpand && currentlyExpanded {
-                    if Date() < self.manualRevealUntil { return }
                     // 拖拽进行中，完全不收起
                     if DragState.shared.isDragging { return }
+                    // 右键菜单打开期间，完全不收起（鼠标移到菜单项上必然离开悬停区域）
+                    if MenuTrackingState.shared.isMenuOpen { return }
+                    // 批量删除多选模式下，完全不收起
+                    if model.isSelectingFiles { return }
                     guard NSEvent.pressedMouseButtons == 0 else { return }
-                    guard self.collapseWork[entry.id] == nil else { return }
-                    let work = DispatchWorkItem { [weak self] in
-                        guard let self else { return }
-                        self.collapseWork[entry.id] = nil
-                        if DragState.shared.isDragging { return }
-                        let m2 = NSEvent.mouseLocation
-                        let zone = self.expandedFrame(on: screen).insetBy(dx: -20, dy: -16)
-                        if !zone.contains(m2) && NSEvent.pressedMouseButtons == 0 {
-                            self.model.setExpanded(false, for: entry.id)
-                        }
-                    }
-                    self.collapseWork[entry.id] = work
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+                    // 面板上弹出的 sheet（如"新建分组"）常常渲染在悬停区域之外，
+                    // 鼠标移进去编辑时不应该被判定为"移出面板"而收起。
+                    if entry.panel.isKeyWindow { return }
+                    if entry.panel.attachedSheet != nil { return }
+                    if entry.panel.childWindows?.contains(where: { $0.isKeyWindow }) == true { return }
+                    collapseWork[entry.id]?.cancel()
+                    collapseWork[entry.id] = nil
+                    model.setExpanded(false, for: entry.id)
                 }
             }
-        }
-        if let t = hoverTimer { RunLoop.main.add(t, forMode: .common) }
     }
 }
 
@@ -1597,9 +2147,9 @@ enum Anim {
         case .off:
             return nil
         case .gentle:
-            return expanded ? .easeInOut(duration: 0.22) : .easeInOut(duration: 0.16)
+            return expanded ? .easeOut(duration: 0.15) : .easeInOut(duration: 0.13)
         case .standard:
-            return expanded ? .easeInOut(duration: 0.31) : .easeInOut(duration: 0.21)
+            return expanded ? .easeOut(duration: 0.19) : .easeInOut(duration: 0.16)
         }
     }
 
@@ -1608,9 +2158,9 @@ enum Anim {
         case .off:
             return nil
         case .gentle:
-            return expanded ? .easeOut(duration: 0.13).delay(0.04) : .easeInOut(duration: 0.14)
+            return expanded ? .easeOut(duration: 0.10).delay(0.02) : .easeInOut(duration: 0.11)
         case .standard:
-            return expanded ? .easeOut(duration: 0.17).delay(0.06) : .easeInOut(duration: 0.17)
+            return expanded ? .easeOut(duration: 0.12).delay(0.025) : .easeInOut(duration: 0.13)
         }
     }
 
@@ -1619,9 +2169,9 @@ enum Anim {
         case .off:
             return nil
         case .gentle:
-            return expanded ? .easeOut(duration: 0.055) : .easeInOut(duration: 0.13)
+            return expanded ? .easeOut(duration: 0.04) : .easeInOut(duration: 0.11)
         case .standard:
-            return expanded ? .easeOut(duration: 0.065) : .easeInOut(duration: 0.16)
+            return expanded ? .easeOut(duration: 0.05) : .easeInOut(duration: 0.13)
         }
     }
 }
@@ -1644,12 +2194,19 @@ struct NookRootView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            ExpandedNook(model: model, panelID: panelID)
+            ExpandedNook(model: model, panelID: panelID, isActive: isExpanded)
                 .opacity(isExpanded ? 1 : 0)
                 .allowsHitTesting(isExpanded)
                 .animation(Anim.contentReveal(expanded: isExpanded, strength: animationStrength), value: isExpanded)
                 .onChange(of: isExpanded) { expanded in
-                    if expanded { model.recentFiles.refreshRecent() }
+                    if expanded {
+                        model.recentFiles.refreshRecent()
+                    } else {
+                        // Whatever caused the collapse — hovering away, an explicit close, or a
+                        // successful drag-out — reopening later should start from the plain view,
+                        // not resume whatever selection state was left over from before.
+                        model.isSelectingFiles = false
+                    }
                 }
 
             CompactNook(model: model, panelID: panelID)
@@ -1658,13 +2215,20 @@ struct NookRootView: View {
                 .animation(Anim.compact(expanded: isExpanded, strength: animationStrength), value: isExpanded)
         }
         .frame(
-            width: isExpanded ? metrics.expandedWidth : NookLayout.compactTotalWidth,
-            height: isExpanded ? metrics.expandedHeight : NookLayout.compactHeight,
+            width: isExpanded ? metrics.expandedWidth : metrics.compactTotalWidth,
+            height: isExpanded ? metrics.expandedHeight : metrics.compactHeight,
             alignment: .top
         )
         .onTapGesture {
             // 拖拽结束时不触发 tap 收起
             guard !DragState.shared.isDragging else { return }
+            // 点击文件卡片（原生拖拽视图）时不应该冒泡到这里把面板收起。消费掉这个标记而不是
+            // 只读它——如果靠一个固定延时来复位标记，这里的手势识别和那个延时谁先谁后没有
+            // 保证，很容易复位得太早导致这次判断又扑了个空。
+            if PillInteractionState.shared.suppressNextRootTap {
+                PillInteractionState.shared.suppressNextRootTap = false
+                return
+            }
             model.setExpanded(!isExpanded, for: panelID)
         }
         .contextMenu {
@@ -1766,9 +2330,18 @@ private struct ShoulderArc: Shape {
 }
 
 struct DrawerPanelShape: Shape {
+    // Floating card on all four sides — previously the top corners were squared off (0 radius)
+    // to sit flush against the menu bar like a drawer; now it's fully rounded to read as a
+    // card floating just below the menu bar instead.
+    func path(in rect: CGRect) -> Path {
+        RoundedRectangle(cornerRadius: 64, style: .continuous).path(in: rect)
+    }
+}
+
+struct NotchedCompactIslandShape: Shape {
     func path(in rect: CGRect) -> Path {
         UnevenRoundedRectangle(
-            cornerRadii: .init(topLeading: 0, bottomLeading: 22, bottomTrailing: 22, topTrailing: 0),
+            cornerRadii: .init(topLeading: 0, bottomLeading: 20, bottomTrailing: 20, topTrailing: 0),
             style: .continuous
         ).path(in: rect)
     }
@@ -1786,28 +2359,52 @@ struct CompactNook: View {
         self._player = ObservedObject(wrappedValue: model.musicPlayer)
     }
 
+    private var metrics: NookPanelMetrics {
+        model.metrics(for: panelID)
+    }
+
     var body: some View {
+        Group {
+            if metrics.hasPhysicalNotch {
+                notchedIsland
+            } else {
+                legacyCompactNotch
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: metrics.compactHeight)
+        .onAppear { accent = player.artwork?.dominantColor() ?? defaultAccent }
+        .onChange(of: player.artwork) { img in
+            withAnimation(.easeInOut(duration: 0.45)) {
+                accent = img?.dominantColor() ?? defaultAccent
+            }
+        }
+        .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
+            model.addFiles(from: providers, panelID: panelID)
+        }
+        .contextMenu {
+            PanelContextMenu(model: model, panelID: panelID)
+        }
+    }
+
+    private var legacyCompactNotch: some View {
         let s = NookLayout.compactShoulderSize
-        ZStack(alignment: .top) {
-            // Top strip — pixel-seals the screen edge across full panel width
+        return ZStack(alignment: .top) {
             Rectangle()
                 .fill(Color.black)
                 .frame(height: 5)
                 .frame(maxWidth: .infinity)
 
-            // Left concave shoulder
             ShoulderArc(side: .left)
                 .fill(Color.black)
                 .frame(width: s, height: s)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Right concave shoulder
             ShoulderArc(side: .right)
                 .fill(Color.black)
                 .frame(width: s, height: s)
                 .frame(maxWidth: .infinity, alignment: .trailing)
 
-            // Notch body — centered, constrained to compactWidth
             CompactNotchShape()
                 .fill(Color.black)
                 .overlay(alignment: .bottom) {
@@ -1844,19 +2441,59 @@ struct CompactNook: View {
                 .shadow(color: .black.opacity(0.35), radius: 2, x: 0, y: 5)
                 .frame(width: NookLayout.compactWidth)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: NookLayout.compactHeight)
-        .onAppear { accent = player.artwork?.dominantColor() ?? defaultAccent }
-        .onChange(of: player.artwork) { img in
-            withAnimation(.easeInOut(duration: 0.45)) {
-                accent = img?.dominantColor() ?? defaultAccent
+    }
+
+    private var notchedIsland: some View {
+        ZStack {
+            NotchedCompactIslandShape()
+                .fill(Color.black)
+                .overlay(alignment: .bottom) {
+                    NotchedCompactIslandShape()
+                        .stroke(.white.opacity(0.10), lineWidth: 0.55)
+                        .mask(
+                            LinearGradient(
+                                colors: [.clear, .white.opacity(0.85), .clear],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                }
+                .shadow(color: .black.opacity(0.22), radius: 3, x: 0, y: 2)
+
+            HStack(spacing: 0) {
+                notchedLeadingAccessory
+                    .frame(width: 96, alignment: .leading)
+                    .padding(.leading, 12)
+
+                Spacer(minLength: 0)
+
+                NotchedMusicWaveAccessory(isPlaying: player.isPlaying, accent: accent)
+                    .frame(width: 70, height: 24, alignment: .trailing)
+                    .padding(.trailing, 14)
             }
+            .padding(.top, 1)
         }
-        .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
-            model.addFiles(from: providers, panelID: panelID)
-        }
-        .contextMenu {
-            PanelContextMenu(model: model, panelID: panelID)
+        .frame(width: metrics.compactTotalWidth, height: metrics.compactHeight)
+    }
+
+    @ViewBuilder
+    private var notchedLeadingAccessory: some View {
+        if let artwork = player.artwork {
+            Image(nsImage: artwork)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 28, height: 28)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(.white.opacity(0.18), lineWidth: 0.7)
+                }
+        } else {
+            Image(systemName: "tray.and.arrow.down")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.72))
+                .frame(width: 28, height: 28)
+                .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
     }
 }
@@ -1984,6 +2621,138 @@ struct CompactProgressLine: View {
     }
 }
 
+// SwiftUI TimelineView/repeatForever rebuilds the complete bar hierarchy every frame on
+// macOS. A layer-backed view keeps the same waveform motion in Core Animation, so the app's
+// main thread can sleep while WindowServer composites it.
+private struct CoreAnimationWave: NSViewRepresentable {
+    struct Bar: Equatable {
+        let base: CGFloat
+        let peak: CGFloat
+        let duration: Double
+        let delay: Double
+    }
+
+    let bars: [Bar]
+    let colors: [[NSColor]]
+    let barWidth: CGFloat
+    let spacing: CGFloat
+    let bottomAligned: Bool
+    let isPlaying: Bool
+
+    func makeNSView(context: Context) -> WaveView {
+        WaveView()
+    }
+
+    func updateNSView(_ view: WaveView, context: Context) {
+        view.configure(
+            bars: bars,
+            colors: colors,
+            barWidth: barWidth,
+            spacing: spacing,
+            bottomAligned: bottomAligned,
+            isPlaying: isPlaying
+        )
+    }
+
+    final class WaveView: NSView {
+        private var barLayers: [CAGradientLayer] = []
+        private var bars: [Bar] = []
+        private var colors: [[NSColor]] = []
+        private var barWidth: CGFloat = 0
+        private var spacing: CGFloat = 0
+        private var bottomAligned = false
+        private var isPlaying = false
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer = CALayer()
+            layer?.masksToBounds = false
+        }
+
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func layout() {
+            super.layout()
+            layoutBars(restartAnimations: false)
+        }
+
+        func configure(
+            bars: [Bar], colors: [[NSColor]], barWidth: CGFloat, spacing: CGFloat,
+            bottomAligned: Bool, isPlaying: Bool
+        ) {
+            let geometryChanged = self.bars != bars || self.barWidth != barWidth
+                || self.spacing != spacing || self.bottomAligned != bottomAligned
+            let playStateChanged = self.isPlaying != isPlaying
+            self.bars = bars
+            self.colors = colors
+            self.barWidth = barWidth
+            self.spacing = spacing
+            self.bottomAligned = bottomAligned
+            self.isPlaying = isPlaying
+
+            if barLayers.count != bars.count {
+                barLayers.forEach { $0.removeFromSuperlayer() }
+                barLayers = bars.map { _ in
+                    let gradient = CAGradientLayer()
+                    gradient.startPoint = CGPoint(x: 0.5, y: 1)
+                    gradient.endPoint = CGPoint(x: 0.5, y: 0)
+                    layer?.addSublayer(gradient)
+                    return gradient
+                }
+            }
+            layoutBars(restartAnimations: geometryChanged || playStateChanged)
+        }
+
+        private func layoutBars(restartAnimations: Bool) {
+            guard bounds.width > 0, bounds.height > 0 else { return }
+            let totalWidth = CGFloat(bars.count) * barWidth + CGFloat(max(0, bars.count - 1)) * spacing
+            var x = (bounds.width - totalWidth) / 2
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            for (index, spec) in bars.enumerated() {
+                let bar = barLayers[index]
+                let palette = colors.indices.contains(index) ? colors[index] : [.white]
+                bar.colors = palette.map(\.cgColor)
+                bar.cornerRadius = barWidth / 2
+                bar.bounds = CGRect(x: 0, y: 0, width: barWidth, height: spec.peak)
+                bar.anchorPoint = CGPoint(x: 0.5, y: bottomAligned ? 1 : 0.5)
+                bar.position = CGPoint(
+                    x: x + barWidth / 2,
+                    y: bottomAligned ? bounds.maxY : bounds.midY
+                )
+                bar.shadowColor = palette.first?.cgColor
+                bar.shadowOpacity = isPlaying ? 0.28 : 0.08
+                bar.shadowRadius = isPlaying ? 2 : 0.5
+                x += barWidth + spacing
+
+                guard restartAnimations else { continue }
+                bar.removeAnimation(forKey: "wave")
+                if isPlaying {
+                    let animation = CABasicAnimation(keyPath: "transform.scale.y")
+                    animation.fromValue = max(0.05, spec.base / spec.peak)
+                    animation.toValue = 1
+                    animation.duration = spec.duration
+                    animation.beginTime = CACurrentMediaTime() + spec.delay
+                    animation.autoreverses = true
+                    animation.repeatCount = .infinity
+                    animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    animation.fillMode = .both
+                    animation.isRemovedOnCompletion = false
+                    bar.transform = CATransform3DIdentity
+                    bar.add(animation, forKey: "wave")
+                } else {
+                    bar.transform = CATransform3DMakeScale(1, max(0.05, spec.base / spec.peak), 1)
+                }
+            }
+            CATransaction.commit()
+        }
+    }
+}
+
 struct MusicWaveIndicator: View {
     var isPlaying: Bool
     // 5 bars, each with its own frequency and phase offset
@@ -1991,21 +2760,65 @@ struct MusicWaveIndicator: View {
         (3.1, 0.0), (4.3, 1.1), (2.7, 2.3), (3.8, 0.7), (4.9, 1.8)
     ]
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1/60, paused: !isPlaying)) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate
-            HStack(alignment: .bottom, spacing: 1.5) {
-                ForEach(0..<bars.count, id: \.self) { i in
-                    let b = bars[i]
-                    let norm = sin(t * b.freq + b.phase) * 0.5 + 0.5  // 0…1
-                    let h: CGFloat = isPlaying ? (2.5 + norm * 5.0) : 2.5  // 2.5–7.5px
-                    Capsule()
-                        .fill(i % 2 == 0 ? Color(red: 0.72, green: 0.45, blue: 1.0).opacity(0.9) : Color.white.opacity(0.85))
-                        .frame(width: 1.8, height: h)
-                        .animation(Anim.micro, value: isPlaying)
-                }
-            }
-        }
+        CoreAnimationWave(
+            bars: bars.map { .init(base: 2.5, peak: 7.5, duration: .pi / $0.freq, delay: $0.phase / $0.freq) },
+            colors: bars.indices.map { $0.isMultiple(of: 2)
+                ? [NSColor(red: 0.72, green: 0.45, blue: 1, alpha: 0.9)]
+                : [NSColor.white.withAlphaComponent(0.85)]
+            },
+            barWidth: 1.8,
+            spacing: 1.5,
+            bottomAligned: true,
+            isPlaying: isPlaying
+        )
         .frame(height: 8)  // hard cap — notch is 12px, safe margin
+    }
+}
+
+struct NotchedMusicWaveAccessory: View {
+    let isPlaying: Bool
+    let accent: Color
+
+    private let bars: [(freq: Double, phase: Double, base: CGFloat, amp: CGFloat)] = [
+        (2.7, 0.2, 5.0, 8.0),
+        (3.9, 1.4, 7.0, 11.0),
+        (3.2, 2.6, 4.0, 9.0),
+        (4.7, 0.8, 8.0, 12.0),
+        (2.4, 2.1, 6.0, 13.0),
+        (4.2, 3.0, 5.0, 10.0),
+        (3.5, 1.0, 7.0, 11.0),
+        (5.1, 2.0, 4.0, 8.0),
+        (2.9, 3.4, 6.0, 9.0)
+    ]
+
+    var body: some View {
+        CoreAnimationWave(
+            bars: bars.map {
+                .init(base: max(3, $0.base * 0.55), peak: $0.base + $0.amp,
+                      duration: .pi / $0.freq, delay: $0.phase / $0.freq)
+            },
+            colors: bars.indices.map { index in
+                [
+                    NSColor(accent).withAlphaComponent(index.isMultiple(of: 2) ? 0.95 : 0.62),
+                    NSColor.white.withAlphaComponent(index.isMultiple(of: 3) ? 0.90 : 0.58)
+                ]
+            },
+            barWidth: 3,
+            spacing: 2.4,
+            bottomAligned: false,
+            isPlaying: isPlaying
+        )
+        .frame(height: 22)
+        .padding(.horizontal, 7)
+        .background(
+            Capsule(style: .continuous)
+                .fill(.white.opacity(isPlaying ? 0.075 : 0.045))
+        )
+        .overlay {
+            Capsule(style: .continuous)
+                .stroke(.white.opacity(isPlaying ? 0.16 : 0.08), lineWidth: 0.7)
+        }
+        .opacity(isPlaying ? 1 : 0.72)
     }
 }
 
@@ -2013,49 +2826,57 @@ struct CompactGlassCapsule: View {
     @EnvironmentObject var settings: AppSettings
 
     var body: some View {
-        TimelineView(.animation) { timeline in
-            let seconds = timeline.date.timeIntervalSinceReferenceDate
-            let angle = settings.flowBorderEnabled
-                ? Angle.degrees(seconds.truncatingRemainder(dividingBy: 3.2) / 3.2 * 360)
-                : .degrees(0)
-
-            Capsule(style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay {
-                    Capsule(style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    .black.opacity(0.78),
-                                    .black.opacity(0.58),
-                                    .white.opacity(0.10)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                }
-                .overlay {
-                    Capsule(style: .continuous)
-                        .stroke(.black.opacity(0.36), lineWidth: 1)
-                }
-                .overlay {
-                    Capsule(style: .continuous)
-                        .stroke(
-                            AngularGradient(
-                                colors: compactBorderColors,
-                                center: .center,
-                                angle: angle
-                            ),
-                            lineWidth: 1.5
-                        )
-                }
-                .overlay(alignment: .top) {
-                    Capsule(style: .continuous)
-                        .stroke(.white.opacity(0.24), lineWidth: 0.8)
-                        .padding(1)
-                }
+        if settings.flowBorderEnabled {
+            TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { timeline in
+                capsule(angle: animatedAngle(for: timeline.date))
+            }
+        } else {
+            capsule(angle: .degrees(0))
         }
+    }
+
+    private func animatedAngle(for date: Date) -> Angle {
+        let seconds = date.timeIntervalSinceReferenceDate
+        return .degrees(seconds.truncatingRemainder(dividingBy: 3.2) / 3.2 * 360)
+    }
+
+    private func capsule(angle: Angle) -> some View {
+        Capsule(style: .continuous)
+            .fill(.ultraThinMaterial)
+            .overlay {
+                Capsule(style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                .black.opacity(0.78),
+                                .black.opacity(0.58),
+                                .white.opacity(0.10)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            }
+            .overlay {
+                Capsule(style: .continuous)
+                    .stroke(.black.opacity(0.36), lineWidth: 1)
+            }
+            .overlay {
+                Capsule(style: .continuous)
+                    .stroke(
+                        AngularGradient(
+                            colors: compactBorderColors,
+                            center: .center,
+                            angle: angle
+                        ),
+                        lineWidth: 1.5
+                    )
+            }
+            .overlay(alignment: .top) {
+                Capsule(style: .continuous)
+                    .stroke(.white.opacity(0.24), lineWidth: 0.8)
+                    .padding(1)
+            }
     }
 
     private var compactBorderColors: [Color] {
@@ -2078,6 +2899,7 @@ struct CompactGlassCapsule: View {
 struct ExpandedNook: View {
     @ObservedObject var model: NookModel
     let panelID: UUID
+    let isActive: Bool
     @State private var activeTab: NookTab = .files
 
     private let tabW: CGFloat = 78
@@ -2101,7 +2923,9 @@ struct ExpandedNook: View {
                         case .files:  return 0
                         case .music:  return tabW + tabGap
                         case .pinned: return (tabW + tabGap) * 2
-                        case .recent: return (tabW + tabGap) * 3
+                        case .linkGroups: return (tabW + tabGap) * 3
+                        case .links: return (tabW + tabGap) * 4
+                        case .recent: return (tabW + tabGap) * 5
                         }
                     }())
                     .animation(Anim.micro, value: activeTab)
@@ -2110,23 +2934,34 @@ struct ExpandedNook: View {
                     tabButton(icon: "tray.and.arrow.down", label: "文件", tab: .files)
                     tabButton(icon: "music.note", label: "音乐", tab: .music)
                     tabButton(icon: "star.fill", label: "收藏", tab: .pinned)
+                    tabButton(icon: "square.stack.3d.up.fill", label: "分组", tab: .linkGroups)
+                    tabButton(icon: "link", label: "链接", tab: .links)
                     tabButton(icon: "clock", label: "最近", tab: .recent)
                     Spacer()
                 }
             }
 
-            if activeTab == .files {
-                DropShelf(model: model, panelID: panelID)
-            } else if activeTab == .music {
-                MusicPlayerView(player: model.musicPlayer)
-            } else if activeTab == .pinned {
-                PinnedView(favModel: model.finderFavorites)
-            } else {
-                RecentView(model: model.recentFiles)
+            Group {
+                if activeTab == .files {
+                    DropShelf(model: model, panelID: panelID)
+                } else if activeTab == .music {
+                    MusicPlayerView(player: model.musicPlayer)
+                } else if activeTab == .pinned {
+                    PinnedView(favModel: model.finderFavorites)
+                } else if activeTab == .recent {
+                    RecentView(model: model.recentFiles)
+                } else if activeTab == .links {
+                    QuickLinksView(model: model.quickLinks)
+                } else {
+                    LinkGroupsView(model: model.quickLinks)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
 
             Divider().background(.white.opacity(0.08))
-            SystemStatsBar()
+            SystemStatsBar(isVisible: isActive)
+                .frame(height: 26)
         }
         .padding(.horizontal, 20)
         .padding(.top, metrics.topContentInset)
@@ -2134,14 +2969,18 @@ struct ExpandedNook: View {
         .frame(width: NookLayout.expandedContentWidth, height: metrics.rawContentHeight)
         .clipped()
         .background {
-            LiquidPanelShape()
+            LiquidPanelShape(isActive: isActive)
                 .environmentObject(model.settings)
         }
         .scaleEffect(metrics.scale, anchor: .top)
         .frame(width: metrics.expandedContentWidth, height: metrics.expandedContentHeight)
-        .onAppear { model.recentFiles.refreshRecent() }
+        .onAppear {
+            model.recentFiles.refreshRecent()
+            model.setActiveTab(activeTab, for: panelID)
+        }
         .onChange(of: activeTab) { tab in
             if tab == .recent { model.recentFiles.refreshRecent() }
+            model.setActiveTab(tab, for: panelID)
         }
         .onDrop(of: [UTType.fileURL.identifier], isTargeted: nil) { providers in
             model.addFiles(from: providers, panelID: panelID)
@@ -2207,42 +3046,80 @@ struct MusicPlayerView: View {
     @State private var artPulse = false
 
     var body: some View {
-        HStack(alignment: .center, spacing: 16) {
-            albumArtView
+        GeometryReader { geo in
+            VStack(spacing: 0) {
+                mainCard
+                    .frame(height: min(155, geo.size.height))
+                    .padding(.horizontal, 8)
+                    .padding(.top, 8)
+                Spacer(minLength: 24)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            .clipped()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: player.artwork) { img in
+            withAnimation(.easeInOut(duration: 0.6)) {
+                accent = img?.dominantColor() ?? defaultAccent
+            }
+        }
+    }
+
+    private var mainCard: some View {
+        HStack(alignment: .center, spacing: 12) {
+            albumArtView(size: 80, glowSize: 110)
                 .onTapGesture {
-                    let bid = player.effectiveBundleID
+                    let bid = player.controlBundleID
                     if !bid.isEmpty { MediaRemote.activateApp(bundleID: bid) }
                 }
                 .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
 
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .top, spacing: 10) {
-                    VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
+                Spacer().frame(height: 10)
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(player.title.isEmpty ? "未在播放" : player.title)
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.system(size: 17, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
                             .truncationMode(.tail)
+                            .contentTransition(.identity)
+                            .transaction { $0.animation = nil }
                         Text(player.artist.isEmpty
                              ? (player.title.isEmpty ? "打开音乐 App 开始播放" : "—")
                              : player.artist)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(.white.opacity(player.title.isEmpty ? 0.28 : 0.44))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(player.title.isEmpty ? 0.28 : 0.58))
                             .lineLimit(1)
                             .truncationMode(.tail)
+                            .contentTransition(.identity)
+                            .transaction { $0.animation = nil }
                     }
-                    Spacer()
-                    if player.showLikeButton {
-                        Button { player.toggleLike() } label: {
-                            Image(systemName: player.isLiked ? "heart.fill" : "heart")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(player.isLiked ? Color.red : .white.opacity(0.42))
-                                .frame(width: 26, height: 26)
-                                .background(.white.opacity(0.055), in: Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .transaction { $0.animation = nil }
+                    Button { player.toggleLock(for: "com.apple.Music") } label: {
+                        Image(systemName: player.lockedBundleID == "com.apple.Music" ? "lock.fill" : "lock.open")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(player.lockedBundleID == "com.apple.Music" ? accent : .white.opacity(0.42))
+                            .frame(width: 22, height: 22)
+                            .background(.white.opacity(player.lockedBundleID == "com.apple.Music" ? 0.1 : 0.055), in: Circle())
                     }
+                    .buttonStyle(.plain)
+                    .help(player.lockedBundleID == "com.apple.Music" ? "已锁定只显示 Apple Music，不会被其它来源切换" : "锁定只显示 Apple Music，不被网易云等来源切换")
+                    .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                    .transaction { $0.animation = nil }
+                    Button { player.toggleLike() } label: {
+                        Image(systemName: player.isLiked ? "heart.fill" : "heart")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(player.isLiked ? Color.red : .white.opacity(0.42))
+                            .frame(width: 22, height: 22)
+                            .background(.white.opacity(player.showLikeButton ? 0.055 : 0), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(player.showLikeButton ? 1 : 0)
+                    .disabled(!player.showLikeButton)
+                    .onHover { inside in if inside && player.showLikeButton { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                    .transaction { $0.animation = nil }
                 }
 
                 if player.trackDuration > 0 {
@@ -2258,39 +3135,42 @@ struct MusicPlayerView: View {
                         .frame(height: 4)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 PlaybackControlTray(player: player, accent: accent)
             }
             .frame(maxHeight: .infinity)
         }
-        .padding(.leading, 14)
+        .padding(.leading, 16)
         .padding(.trailing, 16)
-        .padding(.vertical, 13)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [.white.opacity(0.06), .white.opacity(0.035)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
+            // Flat fill instead of a top-leading-to-bottom-trailing gradient — the old gradient's
+            // brighter corner landed right under the title, making it read as a separate lighter
+            // box instead of one uniform card. Larger continuous ("squircle") radius plus a soft
+            // diagonal glass-style highlight stroke instead of a flat one line, for a more
+            // deliberate, premium-looking curve.
+            RoundedRectangle(cornerRadius: 32, style: .continuous)
+                .fill(.white.opacity(0.10))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(.white.opacity(0.11), lineWidth: 0.7)
+                    RoundedRectangle(cornerRadius: 32, style: .continuous)
+                        .stroke(
+                            LinearGradient(
+                                colors: [.white.opacity(0.28), .white.opacity(0.08), .white.opacity(0.16)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 1
+                        )
                 }
-        }
-        .onChange(of: player.artwork) { img in
-            withAnimation(.easeInOut(duration: 0.6)) {
-                accent = img?.dominantColor() ?? defaultAccent
-            }
+                .shadow(color: .black.opacity(0.45), radius: 10, x: 0, y: 5)
         }
     }
 
     @ViewBuilder
-    private var albumArtView: some View {
+    private func albumArtView(size: CGFloat, glowSize: CGFloat) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .fill(
@@ -2305,7 +3185,7 @@ struct MusicPlayerView: View {
                         endRadius: 72
                     )
                 )
-                .frame(width: 118, height: 118)
+                .frame(width: glowSize, height: glowSize)
                 .blur(radius: 9)
                 .scaleEffect(player.isPlaying && artPulse ? 1.08 : 0.98)
                 .opacity(player.title.isEmpty ? 0.25 : 1)
@@ -2317,7 +3197,7 @@ struct MusicPlayerView: View {
                     Rectangle().fill(accent)
                 }
             }
-            .frame(width: 92, height: 92)
+            .frame(width: size + 4, height: size + 4)
             .clipShape(RoundedRectangle(cornerRadius: 19, style: .continuous))
             .blur(radius: 18)
             .opacity(player.isPlaying ? 0.54 : 0.34)
@@ -2326,9 +3206,9 @@ struct MusicPlayerView: View {
 
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .fill(.black.opacity(0.24))
-                .frame(width: 88, height: 18)
+                .frame(width: size, height: 18)
                 .blur(radius: 10)
-                .offset(y: 48)
+                .offset(y: size * 0.55)
 
             Group {
                 if let img = player.artwork {
@@ -2337,7 +3217,7 @@ struct MusicPlayerView: View {
                     AlbumPlaceholder(isIdle: player.title.isEmpty)
                 }
             }
-            .frame(width: 88, height: 88)
+            .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -2376,7 +3256,7 @@ struct MusicPlayerView: View {
             .shadow(color: accent.opacity(player.isPlaying ? 0.38 : 0.18), radius: player.isPlaying ? 16 : 10, x: 0, y: 8)
             .shadow(color: .black.opacity(0.34), radius: 12, x: 0, y: 7)
         }
-        .frame(width: 108, height: 104)
+        .frame(width: glowSize, height: glowSize * 0.96)
         .onAppear { updateArtPulse() }
         .onChange(of: player.isPlaying) { _ in updateArtPulse() }
     }
@@ -2423,23 +3303,85 @@ struct AlbumPlaceholder: View {
 struct PlaybackControlTray: View {
     @ObservedObject var player: MusicPlayerModel
     var accent: Color = defaultAccent
+    @State private var volumeExpanded = false
+
+    private var hasAppleMusic: Bool {
+        player.sources.contains { $0.bundleID == "com.apple.Music" }
+    }
+
+    private var volumeIcon: String {
+        let level = player.volume
+        if level <= 0 { return "speaker.slash.fill" }
+        if level < 0.4 { return "speaker.fill" }
+        if level < 0.7 { return "speaker.wave.1.fill" }
+        return "speaker.wave.2.fill"
+    }
 
     var body: some View {
         HStack(spacing: 0) {
-            VolumeBtn(volume: player.volume) { player.setVolume($0) }
-            Spacer()
-            SmallBtn(systemName: "shuffle", tint: player.isShuffle ? accent : nil) { player.toggleShuffle() }
-            Spacer()
-            SmallBtn(systemName: "backward.fill") { player.previousTrack() }
-            Spacer()
-            PlayBtn(isPlaying: player.isPlaying, accent: accent) { player.togglePlayPause() }
-            Spacer()
-            SmallBtn(systemName: "forward.fill") { player.nextTrack() }
-            Spacer()
-            SmallBtn(systemName: player.repeatMode == 1 ? "repeat.1" : "repeat", tint: player.repeatMode > 0 ? accent : nil) { player.toggleRepeat() }
+            Button {
+                withAnimation(Anim.micro) { volumeExpanded.toggle() }
+            } label: {
+                Image(systemName: volumeIcon)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(volumeExpanded ? .white : .white.opacity(0.55))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+
+            // The mixer takes over the whole row (replacing the other controls) instead of
+            // floating on top of them — an overlay here would only ever visually collide with
+            // shuffle/back/play/forward/repeat, since none of them move out of the way for it.
+            if volumeExpanded {
+                Spacer(minLength: 14)
+                mixerRow(label: "系统", level: player.volume) { player.setVolume($0) }
+                if hasAppleMusic {
+                    Spacer(minLength: 16)
+                    mixerRow(label: "Apple Music", level: player.appleMusicVolume) { player.setAppleMusicVolume($0) }
+                }
+            } else {
+                Spacer(minLength: 8)
+                SmallBtn(systemName: "shuffle", tint: player.isShuffle ? accent : nil) { player.toggleShuffle() }
+                Spacer(minLength: 8)
+                SmallBtn(systemName: "backward.fill") { player.previousTrack() }
+                Spacer(minLength: 8)
+                PlayBtn(isPlaying: player.isPlaying, accent: accent) { player.togglePlayPause() }
+                Spacer(minLength: 8)
+                SmallBtn(systemName: "forward.fill") { player.nextTrack() }
+                Spacer(minLength: 8)
+                SmallBtn(systemName: player.repeatMode == 1 ? "repeat.1" : "repeat", tint: player.repeatMode > 0 ? accent : nil) { player.toggleRepeat() }
+            }
         }
         .frame(height: 38)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 2)
+    }
+
+    private func mixerRow(label: String, level: Double, onSet: @escaping (Double) -> Void) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.6))
+                .fixedSize()
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.14)).frame(height: 6)
+                    Capsule().fill(.white.opacity(0.7))
+                        .frame(width: max(0, geo.size.width * level), height: 6)
+                    Circle().fill(.white)
+                        .frame(width: 14, height: 14)
+                        .shadow(color: .black.opacity(0.3), radius: 2, y: 1)
+                        .offset(x: min(max(geo.size.width * level - 7, 0), geo.size.width - 14))
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { v in
+                    onSet(max(0, min(1, v.location.x / geo.size.width)))
+                })
+            }
+            .frame(minHeight: 20)
+        }
     }
 }
 
@@ -2473,7 +3415,8 @@ struct SmallBtn: View {
             Image(systemName: systemName)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(tint ?? .white.opacity(0.75))
-                .frame(width: 24, height: 24)
+                .frame(width: 34, height: 34)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
@@ -2493,6 +3436,13 @@ struct PlayBtn: View {
                 .frame(width: 36, height: 36)
                 .background(accent, in: Circle())
                 .shadow(color: accent.opacity(0.55), radius: 10, x: 0, y: 3)
+                .id(isPlaying ? "pause" : "play")
+                // Force a hard, instant swap — no implicit crossfade/symbol-replace effect
+                // that could make the tap look like it "flashes" before settling.
+                .contentTransition(.identity)
+                .transaction { $0.animation = nil }
+                .frame(width: 50, height: 50)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
@@ -2525,7 +3475,7 @@ struct ProgressBar: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { tl in
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !isPlaying && !isDragging)) { tl in
             let pos = livePos(at: tl.date)
             let progress = duration > 0 ? min(pos / duration, 1.0) : 0
             let thumbSize: CGFloat = (isDragging || isHovering) ? 11 : 8
@@ -2608,50 +3558,6 @@ struct ProgressBar: View {
     }
 }
 
-struct VolumeBtn: View {
-    let volume: Double
-    let onSet: (Double) -> Void
-    @State private var expanded = false
-
-    private var icon: String {
-        if volume <= 0 { return "speaker.slash.fill" }
-        if volume < 0.4 { return "speaker.fill" }
-        if volume < 0.7 { return "speaker.wave.1.fill" }
-        return "speaker.wave.2.fill"
-    }
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Button {
-                withAnimation(Anim.micro) { expanded.toggle() }
-            } label: {
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(expanded ? .white : .white.opacity(0.55))
-                    .frame(width: 28, height: 28)
-            }
-            .buttonStyle(.plain)
-            .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
-            if expanded {
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule().fill(.white.opacity(0.10)).frame(height: 2.5)
-                        Capsule().fill(.white.opacity(0.52))
-                            .frame(width: geo.size.width * volume, height: 2.5)
-                    }
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(DragGesture(minimumDistance: 0).onChanged { v in
-                        onSet(max(0, min(1, v.location.x / geo.size.width)))
-                    })
-                }
-                .frame(width: 54, height: 18)
-                .transition(.opacity.combined(with: .move(edge: .leading)))
-            }
-        }
-    }
-}
-
 struct SpaceKeyHandler: NSViewRepresentable {
     let action: () -> Void
     func makeNSView(context: Context) -> SpaceKeyNSView {
@@ -2691,13 +3597,24 @@ final class QuickLookController: NSObject {
     private static let videoExts: Set<String> = ["mov", "mp4", "m4v", "avi", "mkv", "wmv", "flv", "webm", "m2v", "mpg", "mpeg"]
     private static let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "bmp", "tiff", "tif", "heic", "heif", "webp", "svg"]
 
-    func toggle(urls: [URL], at index: Int) {
-        if let p = process, p.isRunning { p.terminate(); process = nil; return }
+    // The panel auto-collapses once a preview opens (it would otherwise sit on top of / obscure
+    // it), but the spacebar handler that closes the preview again is gated on the panel still
+    // being "expanded" — without this, collapsing it would silently break the second spacebar
+    // press that's supposed to dismiss the preview.
+    var isPreviewShowing: Bool {
+        (process?.isRunning ?? false) || previewWindow != nil
+    }
+
+    /// Returns whether this call opened a preview (true) or closed one (false), so callers can
+    /// e.g. collapse an obscuring panel only when a preview is actually appearing.
+    @discardableResult
+    func toggle(urls: [URL], at index: Int) -> Bool {
+        if let p = process, p.isRunning { p.terminate(); process = nil; return false }
         if let w = previewWindow {
             (w.contentView as? AVPlayerView)?.player?.pause()
             previewWindow = nil
             w.orderOut(nil)  // hide without triggering app-terminate logic
-            return
+            return false
         }
 
         let url = urls[index]
@@ -2719,6 +3636,7 @@ final class QuickLookController: NSObject {
             try? p.run()
             process = p
         }
+        return true
     }
 
     private func makePreviewWindow(title: String, size: NSSize) -> NSWindow {
@@ -2807,11 +3725,12 @@ struct DropShelf: View {
     let panelID: UUID
     @State private var selectedFile: URL? = nil
     @State private var keyMonitor: Any? = nil
+    @State private var selectedURLs: Set<URL> = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header row
-            HStack {
+            HStack(spacing: 10) {
                 HStack(spacing: 5) {
                     Image(systemName: "tray.and.arrow.down")
                         .font(.system(size: 11, weight: .semibold))
@@ -2821,16 +3740,87 @@ struct DropShelf: View {
                         .foregroundStyle(.white.opacity(0.75))
                 }
                 Spacer()
-                ZStack {
-                    Capsule()
-                        .fill(model.stagedFiles.isEmpty ? .white.opacity(0.12) : Color.purple.opacity(0.5))
-                    Text("\(model.stagedFiles.count)")
-                        .font(.system(size: 11, weight: .bold, design: .rounded))
-                        .foregroundStyle(model.stagedFiles.isEmpty ? .white.opacity(0.55) : .white)
+                if model.isSelectingFiles {
+                    Button(selectedURLs.count == model.stagedFiles.count ? "取消全选" : "全选") {
+                        toggleSelectAll()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+
+                    Button {
+                        deleteSelected()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(selectedURLs.isEmpty ? .white.opacity(0.25) : .red.opacity(0.85))
+                    .disabled(selectedURLs.isEmpty)
+
+                    Button("取消") {
+                        exitSelecting()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.75))
+                } else {
+                    ZStack {
+                        Capsule()
+                            .fill(model.stagedFiles.isEmpty ? .white.opacity(0.12) : Color.purple.opacity(0.5))
+                        Text("\(model.stagedFiles.count)")
+                            .font(.system(size: 11, weight: .bold, design: .rounded))
+                            .foregroundStyle(model.stagedFiles.isEmpty ? .white.opacity(0.55) : .white)
+                    }
+                    .frame(width: 30, height: 20)
+
+                    Button {
+                        model.undoStagedFiles()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(model.canUndoStagedFiles ? .white.opacity(0.55) : .white.opacity(0.18))
+                    .disabled(!model.canUndoStagedFiles)
+                    .help("撤回")
+
+                    Button {
+                        model.redoStagedFiles()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(model.canRedoStagedFiles ? .white.opacity(0.55) : .white.opacity(0.18))
+                    .disabled(!model.canRedoStagedFiles)
+                    .help("重做")
+
+                    Button {
+                        model.clearAll()
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(model.stagedFiles.isEmpty ? .white.opacity(0.18) : .white.opacity(0.55))
+                    .disabled(model.stagedFiles.isEmpty)
+                    .help("清空全部")
+
+                    Button {
+                        model.isSelectingFiles = true
+                    } label: {
+                        Image(systemName: "checklist")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white.opacity(0.55))
+                    .disabled(model.stagedFiles.isEmpty)
+                    .help("批量选择")
                 }
-                .frame(width: 30, height: 20)
             }
             .padding(.bottom, 10)
+            .animation(Anim.micro, value: model.isSelectingFiles)
 
             // Divider
             Rectangle()
@@ -2865,17 +3855,19 @@ struct DropShelf: View {
                 .frame(maxWidth: .infinity)
                 Spacer()
             } else {
+                Spacer(minLength: 0)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(model.stagedFiles, id: \.self) { url in
-                            FilePill(model: model, url: url, isSelected: selectedFile == url) {
-                                if selectedFile == url {
-                                    selectedFile = nil
-                                } else {
-                                    selectedFile = url
-                                    model.makePanelKeyHandler?(panelID)
-                                }
-                            }
+                            FilePill(
+                                model: model,
+                                url: url,
+                                isSelected: model.isSelectingFiles ? selectedURLs.contains(url) : selectedFile == url,
+                                isSelecting: model.isSelectingFiles,
+                                multiDragURLs: (model.isSelectingFiles && selectedURLs.contains(url) && selectedURLs.count > 1) ? Array(selectedURLs) : nil,
+                                onDragSucceeded: { model.setExpanded(false, for: panelID) },
+                                onTap: { cmdHeld in tapSelect(url, cmdHeld: cmdHeld) }
+                            )
                         }
                     }
                     .padding(.horizontal, 2)
@@ -2891,6 +3883,7 @@ struct DropShelf: View {
                     .frame(width: 24)
                     .allowsHitTesting(false)
                 }
+                Spacer(minLength: 0)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2898,11 +3891,18 @@ struct DropShelf: View {
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
                 guard event.keyCode == 49,
                       let sel = self.selectedFile,
-                      self.model.expandedPanelID != nil else { return event }
+                      (self.model.expandedPanelID != nil || QuickLookController.shared.isPreviewShowing)
+                else { return event }
                 let idx = self.model.stagedFiles.firstIndex(of: sel) ?? 0
                 // Defer to next run loop — calling window.close() inside a key event handler is unsafe
                 DispatchQueue.main.async {
-                    QuickLookController.shared.toggle(urls: self.model.stagedFiles, at: idx)
+                    let opened = QuickLookController.shared.toggle(urls: self.model.stagedFiles, at: idx)
+                    // The expanded panel sits on top of / obscures the preview otherwise —
+                    // collapse it only when a preview actually opened, not when this same
+                    // spacebar press just closed one.
+                    if opened {
+                        self.model.setExpanded(false, for: self.panelID)
+                    }
                 }
                 return nil  // consume — Finder 收不到
             }
@@ -2910,6 +3910,162 @@ struct DropShelf: View {
         .onDisappear {
             if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil }
         }
+        .onChange(of: model.isSelectingFiles) { isSelecting in
+            if !isSelecting { selectedURLs.removeAll() }
+        }
+    }
+
+    private func tapSelect(_ url: URL, cmdHeld: Bool = false) {
+        // Cmd+click starts (or extends) a multi-selection Finder-style, even without having
+        // explicitly entered "批量选择" mode first via the checklist icon or context menu.
+        if model.isSelectingFiles || cmdHeld {
+            if !model.isSelectingFiles {
+                model.isSelectingFiles = true
+            }
+            if selectedURLs.contains(url) {
+                selectedURLs.remove(url)
+            } else {
+                selectedURLs.insert(url)
+            }
+            return
+        }
+        if selectedFile == url {
+            selectedFile = nil
+        } else {
+            selectedFile = url
+            model.makePanelKeyHandler?(panelID)
+        }
+    }
+
+    private func toggleSelectAll() {
+        if selectedURLs.count == model.stagedFiles.count {
+            selectedURLs.removeAll()
+        } else {
+            selectedURLs = Set(model.stagedFiles)
+        }
+    }
+
+    private func deleteSelected() {
+        model.remove(urls: selectedURLs)
+        selectedURLs.removeAll()
+        if model.stagedFiles.isEmpty { model.isSelectingFiles = false }
+    }
+
+    private func exitSelecting() {
+        model.isSelectingFiles = false
+        selectedURLs.removeAll()
+    }
+}
+
+// NSHostingView already conforms to NSDraggingSource itself (for its own .onDrag machinery),
+// and that conformance is `public`, not `open`, so it can't be overridden from here — hence the
+// separate plain-NSObject delegate below rather than making the view itself the drag source.
+private final class DragSourceDelegate: NSObject, NSDraggingSource {
+    var onDragEnded: ((NSDragOperation) -> Void)?
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        onDragEnded?(operation)
+    }
+}
+
+// SwiftUI's .onDrag is built around iOS's long-press-then-drag pattern: on macOS it only
+// recognizes a drag after a brief hold, which felt laggy and frequently dropped the gesture
+// entirely instead of landing in the target app. Finder/Photos-style dragging starts the moment
+// the mouse moves a few points while held, with zero recognition delay — that requires driving
+// beginDraggingSession ourselves from mouseDragged instead of going through .onDrag.
+final class FileDragSourceView<Content: View>: NSHostingView<Content> {
+    var url: URL?
+    // Bool param is whether Cmd was held — Finder-style Cmd+click multi-select.
+    var onTap: ((Bool) -> Void)?
+    // When the pill being dragged is part of an active multi-selection, drag every selected
+    // file together instead of just the one under the cursor — matches Finder's behavior.
+    var multiDragURLs: [URL]?
+    // Called only when the drag actually lands somewhere (operation != []) — not on a drag
+    // that gets cancelled/snapped back, so an aborted drag doesn't collapse the panel out
+    // from under you.
+    var onDragSucceeded: (() -> Void)?
+    private var mouseDownLocation: NSPoint?
+    private var didStartDrag = false
+    private let dragSourceDelegate = DragSourceDelegate()
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownLocation = convert(event.locationInWindow, from: nil)
+        didStartDrag = false
+        // Set as early as possible, not in mouseUp: an isolated repro proved the ancestor
+        // SwiftUI .onTapGesture this view sits inside can fire BEFORE this view's own mouseUp
+        // handler finishes running (child mouseDown -> ancestor tap fires -> child mouseUp),
+        // so setting the suppression flag in mouseUp was always too late — the ancestor had
+        // already read it as false by then.
+        PillInteractionState.shared.suppressNextRootTap = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            PillInteractionState.shared.suppressNextRootTap = false
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !didStartDrag, let start = mouseDownLocation, let url else { return }
+        let current = convert(event.locationInWindow, from: nil)
+        let dx = current.x - start.x
+        let dy = current.y - start.y
+        // A plain click has a few points of jitter (especially on trackpads), and if that
+        // jitter alone crossed the threshold it would kick off a real drag session with nowhere
+        // to go — releasing immediately after produces exactly the "snaps back" flicker this was
+        // mistaken for a collapse bug. 6pt gives clicks enough slack while still starting real
+        // drags with no perceptible delay.
+        guard (dx * dx + dy * dy) > 36 else { return }
+        didStartDrag = true
+
+        let urls = (multiDragURLs?.count ?? 0) > 1 ? multiDragURLs! : [url]
+        let items: [NSDraggingItem] = urls.enumerated().map { index, itemURL in
+            let item = NSDraggingItem(pasteboardWriter: itemURL as NSURL)
+            // Small stagger per item so a multi-file drag visibly reads as "several files",
+            // not one image with duplicates hidden directly underneath it.
+            let offset: CGFloat = CGFloat(index) * 10
+            item.setDraggingFrame(bounds.offsetBy(dx: offset, dy: -offset), contents: dragPreviewImage(for: itemURL))
+            return item
+        }
+        dragSourceDelegate.onDragEnded = { [weak self] operation in
+            guard operation != [] else { return }
+            self?.onDragSucceeded?()
+        }
+        beginDraggingSession(with: items, event: event, source: dragSourceDelegate)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if !didStartDrag {
+            onTap?(event.modifierFlags.contains(.command))
+        }
+        mouseDownLocation = nil
+        didStartDrag = false
+    }
+}
+
+struct FileDragSource<Content: View>: NSViewRepresentable {
+    let url: URL
+    var multiDragURLs: [URL]? = nil
+    var onDragSucceeded: (() -> Void)? = nil
+    let onTap: (Bool) -> Void
+    let content: () -> Content
+
+    func makeNSView(context: Context) -> FileDragSourceView<Content> {
+        let view = FileDragSourceView(rootView: content())
+        view.url = url
+        view.multiDragURLs = multiDragURLs
+        view.onDragSucceeded = onDragSucceeded
+        view.onTap = onTap
+        return view
+    }
+
+    func updateNSView(_ nsView: FileDragSourceView<Content>, context: Context) {
+        nsView.rootView = content()
+        nsView.url = url
+        nsView.multiDragURLs = multiDragURLs
+        nsView.onDragSucceeded = onDragSucceeded
+        nsView.onTap = onTap
     }
 }
 
@@ -2917,7 +4073,10 @@ struct FilePill: View {
     @ObservedObject var model: NookModel
     let url: URL
     let isSelected: Bool
-    let onTap: () -> Void
+    var isSelecting: Bool = false
+    var multiDragURLs: [URL]? = nil
+    var onDragSucceeded: (() -> Void)? = nil
+    let onTap: (Bool) -> Void
     private var isImage: Bool {
         guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
         return type.conforms(to: .image)
@@ -2928,9 +4087,7 @@ struct FilePill: View {
     }
 
     var body: some View {
-        Button {
-            onTap()
-        } label: {
+        FileDragSource(url: url, multiDragURLs: multiDragURLs, onDragSucceeded: onDragSucceeded, onTap: onTap) {
             VStack(spacing: 5) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -2943,6 +4100,16 @@ struct FilePill: View {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .stroke(isSelected ? .white.opacity(0.85) : .white.opacity(0.15), lineWidth: isSelected ? 2 : 0.8)
                 }
+                .overlay(alignment: .topTrailing) {
+                    if isSelecting {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 15))
+                            .symbolRenderingMode(.palette)
+                            .foregroundStyle(.white, isSelected ? Color.purple : .white.opacity(0.25))
+                            .background(Circle().fill(.black.opacity(0.35)).padding(-1))
+                            .padding(4)
+                    }
+                }
 
                 Text(url.lastPathComponent)
                     .lineLimit(1)
@@ -2951,13 +4118,22 @@ struct FilePill: View {
                     .frame(width: 66)
             }
             .animation(Anim.micro, value: isSelected)
+            .foregroundStyle(.white.opacity(0.85))
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.white.opacity(0.85))
-        .onDrag {
-            fileDragProvider(for: url)
-        }
+        .frame(width: 66)
+        .fixedSize(horizontal: false, vertical: true)
         .contextMenu {
+            Button("批量选择") {
+                model.isSelectingFiles = true
+            }
+            Divider()
+            Button("从暂存中移除") {
+                model.remove(url)
+            }
+            Button("清空全部") {
+                model.clearAll()
+            }
+            Divider()
             Button("收藏到最近") {
                 model.recentFiles.pin(url)
             }
@@ -2971,44 +4147,9 @@ struct FilePill: View {
             Button("在 Finder 中显示") {
                 model.revealInFinder(url)
             }
-            Divider()
-            Button("从暂存中移除") {
-                model.remove(url)
-            }
-            Button("清空全部") {
-                model.clearAll()
-            }
         }
     }
 
-    private func fileDragProvider(for url: URL) -> NSItemProvider {
-        let provider = NSItemProvider()
-        let fileURLData = url.absoluteString.data(using: .utf8) ?? Data()
-
-        provider.registerDataRepresentation(
-            forTypeIdentifier: UTType.fileURL.identifier,
-            visibility: .all
-        ) { completion in
-            completion(fileURLData, nil)
-            return nil
-        }
-
-        provider.registerFileRepresentation(
-            forTypeIdentifier: contentTypeIdentifier(for: url),
-            fileOptions: [],
-            visibility: .all
-        ) { completion in
-            completion(url, true, nil)
-            return nil
-        }
-
-        provider.suggestedName = url.lastPathComponent
-        return provider
-    }
-
-    private func contentTypeIdentifier(for url: URL) -> String {
-        UTType(filenameExtension: url.pathExtension)?.identifier ?? UTType.data.identifier
-    }
 }
 
 struct PanelContextMenu: View {
@@ -3016,6 +4157,11 @@ struct PanelContextMenu: View {
     let panelID: UUID
 
     var body: some View {
+        Button("批量选择") {
+            model.setActiveTab(.files, for: panelID)
+            model.isSelectingFiles = true
+        }
+        .disabled(model.stagedFiles.isEmpty)
         Button("清空全部") {
             model.clearAll()
         }
@@ -3032,6 +4178,9 @@ struct PanelContextMenu: View {
         }
         Button("设置...") {
             (NSApp.delegate as? AppDelegate)?.showSettings()
+        }
+        Button("重启 ynotch") {
+            model.restart()
         }
         Button("退出 ynotch") {
             model.quit()
@@ -3051,18 +4200,30 @@ final class SystemStatsModel: ObservableObject {
     private var timer: Timer?
     private var prevCPU: (user: UInt32, sys: UInt32, idle: UInt32, nice: UInt32) = (0,0,0,0)
 
-    init() { refresh(); startTimer() }
+    init() {}
 
     var isVisible = false {
-        didSet { if isVisible && oldValue == false { refresh() } }
+        didSet {
+            guard isVisible != oldValue else { return }
+            if isVisible {
+                refresh()
+                startTimer()
+            } else {
+                timer?.invalidate()
+                timer = nil
+            }
+        }
     }
 
     private func startTimer() {
+        timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
-            guard self?.isVisible == true else { return }
             self?.refresh()
         }
-        if let t = timer { RunLoop.main.add(t, forMode: .common) }
+        if let t = timer {
+            t.tolerance = 0.5
+            RunLoop.main.add(t, forMode: .common)
+        }
     }
 
     private func refresh() {
@@ -3131,11 +4292,12 @@ final class SystemStatsModel: ObservableObject {
 // MARK: - SystemStatsBar
 
 struct SystemStatsBar: View {
+    let isVisible: Bool
     @StateObject private var stats = SystemStatsModel()
+    @State private var isDarkMode = isSystemInDarkMode
 
     var body: some View {
-        HStack(spacing: 0) {
-            let _ = { stats.isVisible = true }()
+        HStack(spacing: 8) {
             Spacer()
             HStack(spacing: 0) {
                 statItem(icon: "cpu", label: String(format: "%.0f%%", stats.cpuPercent), color: cpuColor)
@@ -3150,8 +4312,29 @@ struct SystemStatsBar: View {
             .padding(.vertical, 5)
             .background(.white.opacity(0.07), in: Capsule())
             .overlay(Capsule().stroke(.white.opacity(0.10), lineWidth: 0.5))
+
+            // One-tap system-wide Dark/Light Mode toggle — no need to open System Settings.
+            Button {
+                isDarkMode.toggle()
+                toggleSystemAppearance()
+            } label: {
+                Image(systemName: isDarkMode ? "moon.fill" : "sun.max.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isDarkMode ? Color(red: 0.6, green: 0.6, blue: 1.0) : .orange)
+                    .frame(width: 26, height: 26)
+                    .background(.white.opacity(0.07), in: Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.10), lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
+            .help(isDarkMode ? "切换到浅色模式" : "切换到深色模式")
+            .onReceive(DistributedNotificationCenter.default().publisher(for: Notification.Name("AppleInterfaceThemeChangedNotification"))) { _ in
+                isDarkMode = isSystemInDarkMode
+            }
+
             Spacer()
         }
+        .onAppear { stats.isVisible = isVisible }
+        .onChange(of: isVisible) { visible in stats.isVisible = visible }
         .padding(.top, 4)
     }
 
@@ -3258,6 +4441,328 @@ final class FinderFavoritesModel: ObservableObject {
     func move(from source: IndexSet, to destination: Int) {
         favorites.move(fromOffsets: source, toOffset: destination)
         UserDefaults.standard.set(favorites.map(\.id), forKey: orderKey)
+        // 保底：立即落盘，避免应用在写入还没同步到磁盘前就被终止导致顺序丢失
+        UserDefaults.standard.synchronize()
+    }
+}
+
+// MARK: - QuickLinksModel
+
+final class QuickLinksModel: ObservableObject {
+    struct QuickLink: Identifiable, Codable, Equatable {
+        var id: UUID = UUID()
+        var name: String
+        var urlString: String
+        var browserBundleID: String?   // nil = 系统默认浏览器
+        var opensInSmallWindow: Bool = false
+
+        // 自定义解码：老数据可能没有某些字段，缺失时按默认值处理，
+        // 避免新增字段导致整条记录（乃至整个数组）解码失败、数据"看起来消失"。
+        enum CodingKeys: String, CodingKey {
+            case id, name, urlString, browserBundleID, opensInSmallWindow
+        }
+
+        init(id: UUID = UUID(), name: String, urlString: String, browserBundleID: String? = nil, opensInSmallWindow: Bool = false) {
+            self.id = id
+            self.name = name
+            self.urlString = urlString
+            self.browserBundleID = browserBundleID
+            self.opensInSmallWindow = opensInSmallWindow
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            name = try c.decode(String.self, forKey: .name)
+            urlString = try c.decode(String.self, forKey: .urlString)
+            browserBundleID = try c.decodeIfPresent(String.self, forKey: .browserBundleID)
+            opensInSmallWindow = try c.decodeIfPresent(Bool.self, forKey: .opensInSmallWindow) ?? false
+        }
+    }
+
+    // 分组和"链接" tab 是完全独立的两份数据：分组自带自己的链接列表，
+    // 不引用/共享 QuickLinksModel.links，删一边不会影响另一边。
+    struct LinkGroup: Identifiable, Codable, Equatable {
+        var id: UUID = UUID()
+        var name: String
+        var links: [QuickLink] = []
+
+        enum CodingKeys: String, CodingKey {
+            case id, name, links
+        }
+
+        init(id: UUID = UUID(), name: String, links: [QuickLink] = []) {
+            self.id = id
+            self.name = name
+            self.links = links
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            name = try c.decode(String.self, forKey: .name)
+            links = try c.decodeIfPresent([QuickLink].self, forKey: .links) ?? []
+        }
+    }
+
+    struct BrowserOption: Identifiable {
+        var id: String { bundleID }
+        let bundleID: String
+        let name: String
+        let icon: NSImage
+    }
+
+    @Published var links: [QuickLink] = []       // "链接" tab 独立数据
+    @Published var groups: [LinkGroup] = []       // "分组" tab 独立数据（组内自带链接）
+
+    private let storageKey = "quickLinks.items"
+    private let groupsKey = "quickLinks.groups"
+
+    init() { load() }
+
+    private func load() {
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode([QuickLink].self, from: data) {
+            links = decoded
+        }
+        if let data = UserDefaults.standard.data(forKey: groupsKey),
+           let decoded = try? JSONDecoder().decode([LinkGroup].self, from: data) {
+            groups = decoded
+        }
+    }
+
+    private func save() {
+        guard let data = try? JSONEncoder().encode(links) else { return }
+        UserDefaults.standard.set(data, forKey: storageKey)
+    }
+
+    private func saveGroups() {
+        guard let data = try? JSONEncoder().encode(groups) else { return }
+        UserDefaults.standard.set(data, forKey: groupsKey)
+    }
+
+    private func normalizedURL(_ urlString: String) -> String? {
+        var normalized = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        if !normalized.lowercased().hasPrefix("http://") && !normalized.lowercased().hasPrefix("https://") {
+            normalized = "https://" + normalized
+        }
+        return normalized
+    }
+
+    // MARK: "链接" tab（平铺列表）
+
+    func add(name: String, urlString: String, browserBundleID: String?, opensInSmallWindow: Bool = false) {
+        guard let normalized = normalizedURL(urlString) else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        links.append(QuickLink(name: trimmedName.isEmpty ? normalized : trimmedName, urlString: normalized, browserBundleID: browserBundleID, opensInSmallWindow: opensInSmallWindow))
+        save()
+    }
+
+    func update(_ id: UUID, name: String, urlString: String, browserBundleID: String?, opensInSmallWindow: Bool) {
+        guard let idx = links.firstIndex(where: { $0.id == id }), let normalized = normalizedURL(urlString) else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        links[idx].name = trimmedName.isEmpty ? normalized : trimmedName
+        links[idx].urlString = normalized
+        links[idx].browserBundleID = browserBundleID
+        links[idx].opensInSmallWindow = opensInSmallWindow
+        save()
+    }
+
+    func setBrowser(for id: UUID, bundleID: String?) {
+        guard let idx = links.firstIndex(where: { $0.id == id }) else { return }
+        links[idx].browserBundleID = bundleID
+        save()
+    }
+
+    func setSmallWindow(for id: UUID, enabled: Bool) {
+        guard let idx = links.firstIndex(where: { $0.id == id }) else { return }
+        links[idx].opensInSmallWindow = enabled
+        save()
+    }
+
+    func remove(_ link: QuickLink) {
+        links.removeAll { $0.id == link.id }
+        save()
+    }
+
+    func remove(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        links.removeAll { ids.contains($0.id) }
+        save()
+    }
+
+    func move(from source: IndexSet, to destination: Int) {
+        links.move(fromOffsets: source, toOffset: destination)
+        save()
+    }
+
+    // MARK: "分组" tab（组内自带独立链接列表）
+
+    @discardableResult
+    func addGroup(name: String) -> UUID? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let group = LinkGroup(name: trimmed)
+        groups.append(group)
+        saveGroups()
+        return group.id
+    }
+
+    func renameGroup(_ id: UUID, to name: String) {
+        guard let idx = groups.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        groups[idx].name = trimmed
+        saveGroups()
+    }
+
+    func removeGroup(_ id: UUID) {
+        groups.removeAll { $0.id == id }
+        saveGroups()
+    }
+
+    func addLink(toGroup groupID: UUID, name: String, urlString: String, browserBundleID: String?, opensInSmallWindow: Bool = false) {
+        guard let gIdx = groups.firstIndex(where: { $0.id == groupID }), let normalized = normalizedURL(urlString) else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        groups[gIdx].links.append(QuickLink(name: trimmedName.isEmpty ? normalized : trimmedName, urlString: normalized, browserBundleID: browserBundleID, opensInSmallWindow: opensInSmallWindow))
+        saveGroups()
+    }
+
+    func updateLink(inGroup groupID: UUID, linkID: UUID, name: String, urlString: String, browserBundleID: String?, opensInSmallWindow: Bool) {
+        guard let gIdx = groups.firstIndex(where: { $0.id == groupID }),
+              let lIdx = groups[gIdx].links.firstIndex(where: { $0.id == linkID }),
+              let normalized = normalizedURL(urlString) else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        groups[gIdx].links[lIdx].name = trimmedName.isEmpty ? normalized : trimmedName
+        groups[gIdx].links[lIdx].urlString = normalized
+        groups[gIdx].links[lIdx].browserBundleID = browserBundleID
+        groups[gIdx].links[lIdx].opensInSmallWindow = opensInSmallWindow
+        saveGroups()
+    }
+
+    func setBrowser(inGroup groupID: UUID, linkID: UUID, bundleID: String?) {
+        guard let gIdx = groups.firstIndex(where: { $0.id == groupID }),
+              let lIdx = groups[gIdx].links.firstIndex(where: { $0.id == linkID }) else { return }
+        groups[gIdx].links[lIdx].browserBundleID = bundleID
+        saveGroups()
+    }
+
+    func setSmallWindow(inGroup groupID: UUID, linkID: UUID, enabled: Bool) {
+        guard let gIdx = groups.firstIndex(where: { $0.id == groupID }),
+              let lIdx = groups[gIdx].links.firstIndex(where: { $0.id == linkID }) else { return }
+        groups[gIdx].links[lIdx].opensInSmallWindow = enabled
+        saveGroups()
+    }
+
+    func removeLink(fromGroup groupID: UUID, linkID: UUID) {
+        guard let gIdx = groups.firstIndex(where: { $0.id == groupID }) else { return }
+        groups[gIdx].links.removeAll { $0.id == linkID }
+        saveGroups()
+    }
+
+    func moveLink(inGroup groupID: UUID, fromID: UUID, toID: UUID) {
+        guard let gIdx = groups.firstIndex(where: { $0.id == groupID }),
+              let fromIdx = groups[gIdx].links.firstIndex(where: { $0.id == fromID }),
+              let toIdx = groups[gIdx].links.firstIndex(where: { $0.id == toID }),
+              fromIdx != toIdx else { return }
+        groups[gIdx].links.move(fromOffsets: IndexSet(integer: fromIdx), toOffset: toIdx > fromIdx ? toIdx + 1 : toIdx)
+        saveGroups()
+    }
+
+    func openGroup(_ groupID: UUID) {
+        guard let group = groups.first(where: { $0.id == groupID }) else { return }
+        for link in group.links { open(link) }
+    }
+
+    // MARK: 两边共用的打开逻辑
+
+    func open(_ link: QuickLink) {
+        guard let url = URL(string: link.urlString) else { return }
+        if link.opensInSmallWindow {
+            openInSmallWindow(url, browserBundleID: link.browserBundleID)
+            return
+        }
+        if let bundleID = link.browserBundleID,
+           let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // Chromium 系浏览器（Vivaldi/Chrome/Edge/Brave）支持命令行 --new-window --window-size
+    // 来打开一个较小的普通窗口；Safari 没有对应命令行参数，改用 AppleScript 设置新窗口的 bounds。
+    private static let chromiumBundleIDs: Set<String> = [
+        "com.google.Chrome", "com.google.Chrome.beta", "com.microsoft.edgemac",
+        "com.vivaldi.Vivaldi", "com.brave.Browser", "com.operasoftware.Opera"
+    ]
+
+    private func openInSmallWindow(_ url: URL, browserBundleID: String?) {
+        let bundleID = browserBundleID ?? defaultBrowserBundleID()
+        guard let bundleID, let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            NSWorkspace.shared.open(url)
+            return
+        }
+
+        if bundleID == "com.apple.Safari" {
+            openSafariSmallWindow(url)
+        } else if Self.chromiumBundleIDs.contains(bundleID) {
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            config.arguments = ["--new-window", "--window-size=960,720", url.absoluteString]
+            NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: nil)
+        } else {
+            // 未知浏览器不支持小窗口，退回普通打开
+            NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration())
+        }
+    }
+
+    private func openSafariSmallWindow(_ url: URL) {
+        let escaped = url.absoluteString
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = """
+        tell application "Safari"
+            activate
+            set newDoc to make new document with properties {URL:"\(escaped)"}
+            set bounds of front window to {200, 150, 1160, 850}
+        end tell
+        """
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        task.arguments = ["-e", script]
+        try? task.run()
+    }
+
+    private func defaultBrowserBundleID() -> String? {
+        let testURL = URL(string: "https://www.apple.com")!
+        guard let appURL = NSWorkspace.shared.urlForApplication(toOpen: testURL) else { return nil }
+        return Bundle(url: appURL)?.bundleIdentifier
+    }
+
+    // 系统中所有能打开网页的应用，用作浏览器选择列表
+    func installedBrowsers() -> [BrowserOption] {
+        let testURL = URL(string: "https://www.apple.com")!
+        let appURLs = NSWorkspace.shared.urlsForApplications(toOpen: testURL)
+        var seen = Set<String>()
+        var result: [BrowserOption] = []
+        for appURL in appURLs {
+            guard let bundleID = Bundle(url: appURL)?.bundleIdentifier, !seen.contains(bundleID) else { continue }
+            seen.insert(bundleID)
+            var name = FileManager.default.displayName(atPath: appURL.path)
+            if name.hasSuffix(".app") { name = String(name.dropLast(4)) }
+            result.append(BrowserOption(bundleID: bundleID, name: name, icon: NSWorkspace.shared.icon(forFile: appURL.path)))
+        }
+        return result
+    }
+
+    func browserName(for bundleID: String?) -> String {
+        guard let bundleID else { return "默认浏览器" }
+        if let match = installedBrowsers().first(where: { $0.bundleID == bundleID }) {
+            return match.name
+        }
+        return bundleID
     }
 }
 
@@ -3420,6 +4925,702 @@ func fileRow(url: URL, model: RecentFilesModel) -> some View {
     .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
 }
 
+// MARK: - QuickLinksView（链接 tab）
+
+struct QuickLinksView: View {
+    @ObservedObject var model: QuickLinksModel
+    @State private var showingAdd = false
+    @State private var editingLinkID: UUID?
+    @State private var dragging: UUID?
+    @State private var dragTargetId: UUID?
+    @State private var isSelecting = false
+    @State private var selectedIDs: Set<UUID> = []
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 6) {
+                if !model.links.isEmpty {
+                    HStack {
+                        Spacer()
+                        Button(isSelecting ? "取消" : "多选删除") {
+                            isSelecting.toggle()
+                            selectedIDs.removeAll()
+                        }
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .buttonStyle(.plain)
+                        .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                    }
+                }
+
+                if model.links.isEmpty {
+                    Text("暂无快捷链接")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.3))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 20)
+                } else if isSelecting {
+                    ForEach(model.links) { link in
+                        selectableRow(link)
+                    }
+                } else {
+                    ForEach(model.links) { link in
+                        QuickLinkRow(
+                            model: model, link: link,
+                            editingLinkID: $editingLinkID, dragging: $dragging, dragTargetId: $dragTargetId,
+                            onOpen: { model.open(link) },
+                            onSetBrowser: { model.setBrowser(for: link.id, bundleID: $0) },
+                            onToggleSmallWindow: { model.setSmallWindow(for: link.id, enabled: !link.opensInSmallWindow) },
+                            onDelete: { model.remove(link) },
+                            onSave: { name, urlString, browserID, small in
+                                model.update(link.id, name: name, urlString: urlString, browserBundleID: browserID, opensInSmallWindow: small)
+                            },
+                            onReorder: { fromID in
+                                guard let fromIdx = model.links.firstIndex(where: { $0.id == fromID }),
+                                      let toIdx = model.links.firstIndex(where: { $0.id == link.id }) else { return }
+                                model.move(from: IndexSet(integer: fromIdx), to: toIdx > fromIdx ? toIdx + 1 : toIdx)
+                            }
+                        )
+                    }
+                }
+
+                if isSelecting {
+                    HStack(spacing: 10) {
+                        Button {
+                            model.remove(ids: selectedIDs)
+                            selectedIDs.removeAll()
+                            isSelecting = false
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 12))
+                                Text("删除选中（\(selectedIDs.count)）")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .foregroundStyle(selectedIDs.isEmpty ? .white.opacity(0.3) : .red.opacity(0.85))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(selectedIDs.isEmpty)
+                        .onHover { inside in if inside && !selectedIDs.isEmpty { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                        Spacer()
+                    }
+                } else {
+                    Button {
+                        showingAdd = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 14))
+                            Text("添加快捷链接")
+                                .font(.system(size: 12, weight: .medium))
+                            Spacer()
+                        }
+                        .foregroundStyle(.white.opacity(0.55))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                    .popover(isPresented: $showingAdd) {
+                        QuickLinkFormView(
+                            isPresented: $showingAdd,
+                            title: "添加快捷链接",
+                            installedBrowsers: model.installedBrowsers(),
+                            onSave: { name, urlString, browserID, small in
+                                model.add(name: name, urlString: urlString, browserBundleID: browserID, opensInSmallWindow: small)
+                            }
+                        )
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func selectableRow(_ link: QuickLinksModel.QuickLink) -> some View {
+        let isChecked = selectedIDs.contains(link.id)
+        Button {
+            if isChecked { selectedIDs.remove(link.id) } else { selectedIDs.insert(link.id) }
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 14))
+                    .foregroundStyle(isChecked ? .white.opacity(0.9) : .white.opacity(0.3))
+                Image(systemName: "link")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.6))
+                    .frame(width: 20, height: 20)
+                Text(link.name)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isChecked ? .white.opacity(0.12) : .white.opacity(0.05))
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+    }
+}
+
+// MARK: - QuickLinkRow（单个链接行，供"链接"和"分组" tab 共用）
+
+struct QuickLinkRow: View {
+    @ObservedObject var model: QuickLinksModel
+    let link: QuickLinksModel.QuickLink
+    var isCompact: Bool = false
+    @Binding var editingLinkID: UUID?
+    @Binding var dragging: UUID?
+    @Binding var dragTargetId: UUID?
+    var onOpen: () -> Void
+    var onSetBrowser: (String?) -> Void
+    var onToggleSmallWindow: () -> Void
+    var onDelete: () -> Void
+    var onSave: (_ name: String, _ urlString: String, _ browserBundleID: String?, _ opensInSmallWindow: Bool) -> Void
+    var onReorder: (_ fromID: UUID) -> Void
+
+    var body: some View {
+        let isDragging = dragging == link.id
+        let isTarget = dragTargetId == link.id
+
+        Button {
+            if dragging == nil { onOpen() }
+        } label: {
+            if isCompact {
+                HStack(spacing: 7) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.22))
+                    Image(systemName: "link")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .frame(width: 15, height: 18)
+                    Text(link.name)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(isDragging ? 0.3 : 0.88))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .layoutPriority(1)
+                    Spacer(minLength: 6)
+                    Text(model.browserName(for: link.browserBundleID) + (link.opensInSmallWindow ? " · 小窗口" : ""))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.35))
+                        .lineLimit(1)
+                }
+                .frame(height: 26)
+                .padding(.horizontal, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isTarget ? .white.opacity(0.13) : .white.opacity(0.04))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(isTarget ? Color.white.opacity(0.38) : Color.clear, lineWidth: 1)
+                )
+                .scaleEffect(isDragging ? 0.98 : 1.0)
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.25))
+                    Image(systemName: "link")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.6))
+                        .frame(width: 20, height: 20)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(link.name)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.white.opacity(isDragging ? 0.3 : 0.88))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(model.browserName(for: link.browserBundleID) + (link.opensInSmallWindow ? " · 小窗口" : ""))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.white.opacity(0.35))
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isTarget ? .white.opacity(0.14) : .white.opacity(0.05))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(isTarget ? Color.white.opacity(0.4) : Color.clear, lineWidth: 1)
+                )
+                .scaleEffect(isDragging ? 0.96 : 1.0)
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+        .popover(isPresented: Binding(
+            get: { editingLinkID == link.id },
+            set: { v in if !v { editingLinkID = nil } }
+        )) {
+            QuickLinkFormView(
+                isPresented: Binding(
+                    get: { editingLinkID == link.id },
+                    set: { v in if !v { editingLinkID = nil } }
+                ),
+                title: "编辑快捷链接",
+                initialName: link.name,
+                initialURLString: link.urlString,
+                initialBrowserID: link.browserBundleID,
+                initialSmallWindow: link.opensInSmallWindow,
+                installedBrowsers: model.installedBrowsers(),
+                onSave: onSave
+            )
+        }
+        .contextMenu {
+            Button("编辑") { editingLinkID = link.id }
+            Button("复制网址") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(link.urlString, forType: .string)
+            }
+            Menu("更改打开方式") {
+                Button("系统默认浏览器") { onSetBrowser(nil) }
+                ForEach(model.installedBrowsers()) { browser in
+                    Button(browser.name) { onSetBrowser(browser.bundleID) }
+                }
+            }
+            Button {
+                onToggleSmallWindow()
+            } label: {
+                if link.opensInSmallWindow {
+                    Label("取消小窗口打开", systemImage: "checkmark.square")
+                } else {
+                    Label("以小窗口打开", systemImage: "square")
+                }
+            }
+            Divider()
+            Button("删除", role: .destructive) { onDelete() }
+        }
+        .onDrag {
+            dragging = link.id
+            DragState.shared.begin()
+            return NSItemProvider(object: link.id.uuidString as NSString)
+        }
+        .onDrop(of: [.text], isTargeted: Binding(
+            get: { dragTargetId == link.id },
+            set: { v in dragTargetId = v ? link.id : (dragTargetId == link.id ? nil : dragTargetId) }
+        )) { providers in
+            guard let fromId = dragging, fromId != link.id else {
+                dragging = nil; dragTargetId = nil; return false
+            }
+            onReorder(fromId)
+            dragging = nil; dragTargetId = nil
+            DragState.shared.end()
+            return true
+        }
+    }
+}
+
+// MARK: - LinkGroupsView（分组 tab）
+
+struct LinkGroupsView: View {
+    @ObservedObject var model: QuickLinksModel
+    @State private var showingAddGroup = false
+    @State private var renamingGroupID: UUID?
+    @State private var addingLinkToGroupID: UUID?
+    @State private var editingLinkID: UUID?
+    @State private var dragging: UUID?
+    @State private var dragTargetId: UUID?
+    @State private var expandedGroupIDs: Set<UUID> = []
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 5) {
+                if model.groups.isEmpty {
+                    Text("暂无分组")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.3))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.top, 20)
+                } else {
+                    ForEach(model.groups) { group in
+                        groupRow(group)
+                    }
+                }
+
+                Button {
+                    showingAddGroup = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder.badge.plus")
+                            .font(.system(size: 14))
+                        Text("新建分组")
+                            .font(.system(size: 12, weight: .medium))
+                        Spacer()
+                    }
+                    .foregroundStyle(.white.opacity(0.55))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                .popover(isPresented: $showingAddGroup) {
+                    AddGroupView(model: model, isPresented: $showingAddGroup)
+                }
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private func groupRow(_ group: QuickLinksModel.LinkGroup) -> some View {
+        let groupLinks = group.links
+        let isExpanded = expandedGroupIDs.contains(group.id)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                Button {
+                    toggleGroup(group.id)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.42))
+                            .rotationEffect(isExpanded ? .degrees(90) : .degrees(0))
+                        Image(systemName: "folder.fill")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.white.opacity(0.5))
+                        Text(group.name)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+                Text("\(groupLinks.count)")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .padding(.horizontal, 5)
+                    .frame(height: 16)
+                    .background(Capsule().fill(.white.opacity(0.08)))
+                Spacer()
+                Button {
+                    model.openGroup(group.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.system(size: 10, weight: .medium))
+                        Text("打开 \(groupLinks.count)")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(groupLinks.isEmpty ? 0.3 : 0.85))
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+                    .background(Capsule().fill(.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .disabled(groupLinks.isEmpty)
+                .onHover { inside in if inside && !groupLinks.isEmpty { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+
+                Menu {
+                    Button(isExpanded ? "收起分组" : "展开分组") { toggleGroup(group.id) }
+                    Button("添加链接") {
+                        expandedGroupIDs.insert(group.id)
+                        addingLinkToGroupID = group.id
+                    }
+                    Button("重命名分组") { renamingGroupID = group.id }
+                    Divider()
+                    Button("删除分组", role: .destructive) { model.removeGroup(group.id) }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .foregroundStyle(.white.opacity(0.45))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .popover(isPresented: Binding(
+                    get: { renamingGroupID == group.id },
+                    set: { v in if !v { renamingGroupID = nil } }
+                )) {
+                    RenameGroupView(model: model, groupID: group.id, isPresented: Binding(
+                        get: { renamingGroupID == group.id },
+                        set: { v in if !v { renamingGroupID = nil } }
+                    ))
+                }
+            }
+
+            if isExpanded {
+                if groupLinks.isEmpty {
+                    Text("空分组，点下面加一条链接")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.white.opacity(0.3))
+                        .padding(.leading, 28)
+                } else {
+                    ForEach(groupLinks) { link in
+                        QuickLinkRow(
+                            model: model, link: link, isCompact: true,
+                            editingLinkID: $editingLinkID, dragging: $dragging, dragTargetId: $dragTargetId,
+                            onOpen: { model.open(link) },
+                            onSetBrowser: { model.setBrowser(inGroup: group.id, linkID: link.id, bundleID: $0) },
+                            onToggleSmallWindow: { model.setSmallWindow(inGroup: group.id, linkID: link.id, enabled: !link.opensInSmallWindow) },
+                            onDelete: { model.removeLink(fromGroup: group.id, linkID: link.id) },
+                            onSave: { name, urlString, browserID, small in
+                                model.updateLink(inGroup: group.id, linkID: link.id, name: name, urlString: urlString, browserBundleID: browserID, opensInSmallWindow: small)
+                            },
+                            onReorder: { fromID in
+                                model.moveLink(inGroup: group.id, fromID: fromID, toID: link.id)
+                            }
+                        )
+                    }
+                }
+
+                Button {
+                    addingLinkToGroupID = group.id
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 11))
+                        Text("添加")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(.white.opacity(0.4))
+                    .padding(.leading, 29)
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in if inside { NSCursor.pointingHand.push() } else { NSCursor.pop() } }
+            }
+        }
+        .padding(.bottom, 4)
+        .animation(Anim.micro, value: isExpanded)
+        .popover(isPresented: Binding(
+            get: { addingLinkToGroupID == group.id },
+            set: { v in if !v { addingLinkToGroupID = nil } }
+        )) {
+            QuickLinkFormView(
+                isPresented: Binding(
+                    get: { addingLinkToGroupID == group.id },
+                    set: { v in if !v { addingLinkToGroupID = nil } }
+                ),
+                title: "添加链接到「\(group.name)」",
+                installedBrowsers: model.installedBrowsers(),
+                onSave: { name, urlString, browserID, small in
+                    model.addLink(toGroup: group.id, name: name, urlString: urlString, browserBundleID: browserID, opensInSmallWindow: small)
+                }
+            )
+        }
+    }
+
+    private func toggleGroup(_ id: UUID) {
+        if expandedGroupIDs.contains(id) {
+            expandedGroupIDs.remove(id)
+        } else {
+            expandedGroupIDs.insert(id)
+        }
+    }
+}
+
+// 通用的"添加/编辑链接"表单 —— 通过 onSave 闭包决定写到哪份数据（平铺列表 or 某个分组），
+// 不直接持有 QuickLinksModel 的写操作，方便"链接"和"分组" tab 复用同一个 UI。
+struct QuickLinkFormView: View {
+    @Binding var isPresented: Bool
+    var title: String
+    var installedBrowsers: [QuickLinksModel.BrowserOption]
+    var onSave: (_ name: String, _ urlString: String, _ browserBundleID: String?, _ opensInSmallWindow: Bool) -> Void
+
+    @State private var name: String
+    @State private var urlString: String
+    @State private var selectedBrowserID: String?
+    @State private var opensInSmallWindow: Bool
+
+    init(
+        isPresented: Binding<Bool>,
+        title: String,
+        initialName: String = "",
+        initialURLString: String = "",
+        initialBrowserID: String? = nil,
+        initialSmallWindow: Bool = false,
+        installedBrowsers: [QuickLinksModel.BrowserOption],
+        onSave: @escaping (_ name: String, _ urlString: String, _ browserBundleID: String?, _ opensInSmallWindow: Bool) -> Void
+    ) {
+        self._isPresented = isPresented
+        self.title = title
+        self.installedBrowsers = installedBrowsers
+        self.onSave = onSave
+        self._name = State(initialValue: initialName)
+        self._urlString = State(initialValue: initialURLString)
+        self._selectedBrowserID = State(initialValue: initialBrowserID)
+        self._opensInSmallWindow = State(initialValue: initialSmallWindow)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.system(size: 14, weight: .semibold))
+
+            TextField("名称（可选）", text: $name)
+                .textFieldStyle(.roundedBorder)
+            TextField("网址，如 zhihu.com", text: $urlString)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(submit)
+
+            Picker("打开方式", selection: $selectedBrowserID) {
+                Text("系统默认浏览器").tag(String?.none)
+                ForEach(installedBrowsers) { browser in
+                    Text(browser.name).tag(String?.some(browser.bundleID))
+                }
+            }
+
+            Toggle("以小窗口打开", isOn: $opensInSmallWindow)
+                .toggleStyle(.checkbox)
+
+            HStack {
+                Spacer()
+                Button("取消") { isPresented = false }
+                Button("保存", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(urlString.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
+
+    private func submit() {
+        guard !urlString.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        onSave(name, urlString, selectedBrowserID, opensInSmallWindow)
+        isPresented = false
+    }
+}
+
+struct AddGroupView: View {
+    struct LinkDraft: Identifiable {
+        let id = UUID()
+        var name: String = ""
+        var urlString: String = ""
+    }
+
+    @ObservedObject var model: QuickLinksModel
+    @Binding var isPresented: Bool
+    @State private var groupName: String = ""
+    @State private var linkDrafts: [LinkDraft] = [LinkDraft()]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("新建分组")
+                .font(.system(size: 14, weight: .semibold))
+
+            TextField("分组名称，如 Trading", text: $groupName)
+                .textFieldStyle(.roundedBorder)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("组内链接（可选，之后也能加）")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                ForEach($linkDrafts) { $draft in
+                    HStack(spacing: 6) {
+                        TextField("名称", text: $draft.name)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 76)
+                        TextField("网址，如 tradingview.com", text: $draft.urlString)
+                            .textFieldStyle(.roundedBorder)
+                        Button {
+                            removeDraft(draft.id)
+                        } label: {
+                            Image(systemName: "minus.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(linkDrafts.count <= 1)
+                    }
+                }
+
+                Button {
+                    linkDrafts.append(LinkDraft())
+                } label: {
+                    Label("添加一行", systemImage: "plus.circle.fill")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { isPresented = false }
+                Button("创建", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(groupName.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+    }
+
+    private func removeDraft(_ id: UUID) {
+        guard linkDrafts.count > 1 else { return }
+        linkDrafts.removeAll { $0.id == id }
+    }
+
+    private func submit() {
+        guard let groupID = model.addGroup(name: groupName) else { return }
+        for draft in linkDrafts {
+            let url = draft.urlString.trimmingCharacters(in: .whitespaces)
+            guard !url.isEmpty else { continue }
+            model.addLink(toGroup: groupID, name: draft.name, urlString: url, browserBundleID: nil)
+        }
+        isPresented = false
+    }
+}
+
+struct RenameGroupView: View {
+    @ObservedObject var model: QuickLinksModel
+    let groupID: UUID
+    @Binding var isPresented: Bool
+    @State private var name: String = ""
+    @State private var didLoadInitialValue = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("重命名分组")
+                .font(.system(size: 14, weight: .semibold))
+            TextField("分组名称", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit(submit)
+            HStack {
+                Spacer()
+                Button("取消") { isPresented = false }
+                Button("保存", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 240)
+        .onAppear {
+            guard !didLoadInitialValue else { return }
+            didLoadInitialValue = true
+            name = model.groups.first(where: { $0.id == groupID })?.name ?? ""
+        }
+    }
+
+    private func submit() {
+        model.renameGroup(groupID, to: name)
+        isPresented = false
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var model: NookModel
@@ -3509,6 +5710,62 @@ struct SettingsView: View {
     }
 }
 
+func videoThumbnail(for url: URL) -> NSImage? {
+    let asset = AVURLAsset(url: url)
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.appliesPreferredTrackTransform = true
+    generator.maximumSize = CGSize(width: 220, height: 160)
+
+    let time = CMTime(seconds: 1, preferredTimescale: 600)
+    if let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) {
+        return NSImage(cgImage: cgImage, size: .zero)
+    }
+
+    if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) {
+        return NSImage(cgImage: cgImage, size: .zero)
+    }
+
+    return nil
+}
+
+// Drag ghost image for a staged file — mirrors what FilePreview shows in the tray (an actual
+// photo/video-frame thumbnail) instead of a generic document icon, so what you see under the
+// cursor while dragging matches what you were looking at in the tray.
+func dragPreviewImage(for url: URL) -> NSImage {
+    if let type = UTType(filenameExtension: url.pathExtension) {
+        if type.conforms(to: .image), let image = NSImage(contentsOf: url) {
+            return image
+        }
+        if (type.conforms(to: .movie) || type.conforms(to: .audiovisualContent)),
+           let image = videoThumbnail(for: url) {
+            return image
+        }
+    }
+    return NSWorkspace.shared.icon(forFile: url.path)
+}
+
+// Whether the system (not this panel, which stays dark regardless) is currently in Dark Mode.
+var isSystemInDarkMode: Bool {
+    NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+}
+
+// One-click system-wide Dark/Light Mode toggle, in place of digging into System Settings.
+func toggleSystemAppearance() {
+    let script = """
+    tell application "System Events"
+        tell appearance preferences
+            set dark mode to not dark mode
+        end tell
+    end tell
+    """
+    DispatchQueue.global(qos: .userInitiated).async {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        task.arguments = ["-e", script]
+        try? task.run()
+    }
+}
+
 struct FilePreview: View {
     enum Kind {
         case image
@@ -3564,24 +5821,6 @@ struct FilePreview: View {
             .scaledToFit()
             .padding(8)
     }
-
-    private func videoThumbnail(for url: URL) -> NSImage? {
-        let asset = AVURLAsset(url: url)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: 220, height: 160)
-
-        let time = CMTime(seconds: 1, preferredTimescale: 600)
-        if let cgImage = try? generator.copyCGImage(at: time, actualTime: nil) {
-            return NSImage(cgImage: cgImage, size: .zero)
-        }
-
-        if let cgImage = try? generator.copyCGImage(at: .zero, actualTime: nil) {
-            return NSImage(cgImage: cgImage, size: .zero)
-        }
-
-        return nil
-    }
 }
 
 struct RoundIcon: View {
@@ -3606,44 +5845,53 @@ struct RoundIcon: View {
 
 struct LiquidPanelShape: View {
     @EnvironmentObject var settings: AppSettings
+    let isActive: Bool
 
     var body: some View {
-        TimelineView(.animation) { timeline in
-            let seconds = timeline.date.timeIntervalSinceReferenceDate
-            let angle = settings.flowBorderEnabled
-                ? Angle.degrees(seconds.truncatingRemainder(dividingBy: 3.2) / 3.2 * 360)
-                : .degrees(0)
-
-            DrawerPanelShape()
-                .fill(Color.black.opacity(0.92))
-                .overlay {
-                    LinearGradient(
-                        colors: [
-                            .white.opacity(0.055),
-                            .clear
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    .clipShape(DrawerPanelShape())
-                }
-                .overlay {
-                    DrawerPanelShape()
-                        .stroke(.white.opacity(0.07), lineWidth: 0.6)
-                }
-                .overlay {
-                    DrawerPanelShape()
-                        .stroke(
-                            AngularGradient(
-                                colors: panelBorderColors,
-                                center: .center,
-                                angle: angle
-                            ),
-                            lineWidth: 0.65
-                        )
-                }
-                .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 8)
+        if settings.flowBorderEnabled && isActive {
+            TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { timeline in
+                panel(angle: animatedAngle(for: timeline.date))
+            }
+        } else {
+            panel(angle: .degrees(0))
         }
+    }
+
+    private func animatedAngle(for date: Date) -> Angle {
+        let seconds = date.timeIntervalSinceReferenceDate
+        return .degrees(seconds.truncatingRemainder(dividingBy: 3.2) / 3.2 * 360)
+    }
+
+    private func panel(angle: Angle) -> some View {
+        DrawerPanelShape()
+            .fill(Color.black.opacity(0.92))
+            .overlay {
+                LinearGradient(
+                    colors: [
+                        .white.opacity(0.055),
+                        .clear
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                .clipShape(DrawerPanelShape())
+            }
+            .overlay {
+                DrawerPanelShape()
+                    .stroke(.white.opacity(0.07), lineWidth: 0.6)
+            }
+            .overlay {
+                DrawerPanelShape()
+                    .stroke(
+                        AngularGradient(
+                            colors: panelBorderColors,
+                            center: .center,
+                            angle: angle
+                        ),
+                        lineWidth: 0.65
+                    )
+            }
+            .shadow(color: .black.opacity(0.18), radius: 16, x: 0, y: 8)
     }
 
     private var panelBorderColors: [Color] {
@@ -3663,6 +5911,10 @@ struct LiquidPanelShape: View {
 
         return [.white.opacity(0.05), .white.opacity(0.09), .white.opacity(0.07), .white.opacity(0.05)]
     }
+}
+
+guard SingleInstanceLock.acquire() else {
+    exit(0)
 }
 
 let app = NSApplication.shared
